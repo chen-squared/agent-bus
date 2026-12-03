@@ -201,85 +201,91 @@ def probe_adapter_unit(server: FakeConversationServer) -> None:
         "payload": json.dumps({"text": PRIVATE_TEXT}),
     }
 
-    with patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": CSRF_SECRET}, clear=False):
-        with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
-            adapter = AntigravityAdapter(CONVERSATION, sys.executable, str(HERE), server.address)
+    with tempfile.TemporaryDirectory(prefix="bus-agy-adapter-unit-") as unit_run:
+        with patch.dict(
+            os.environ,
+            {"ANTIGRAVITY_CSRF_TOKEN": CSRF_SECRET, "AGENT_BUS_RUN_DIR": unit_run},
+            clear=False,
+        ):
+            with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
+                adapter = AntigravityAdapter(CONVERSATION, sys.executable, str(HERE), server.address)
 
-            # Idle + running both deliver pointer prompts without leaking payload text.
-            for mode, msg in (("idle", ask_msg), ("running", sys_msg), ("idle", digest_msg)):
+                # Idle + running both deliver pointer prompts without leaking payload text.
+                for mode, msg in (("idle", ask_msg), ("running", sys_msg), ("idle", digest_msg)):
+                    cli.reset_mock()
+                    server.mode = mode
+                    adapter.inject(msg)
+                    assert cli.call_count == 1, cli.call_args_list
+                    call_args = cli.call_args[0][0]
+                    assert call_args[0] == "send-message" and call_args[2] == CONVERSATION, call_args
+                    prompt = call_args[3]
+                    assert msg["message_id"] in prompt and PRIVATE_TEXT not in prompt, prompt
+                    assert prompt.count(adapter.bus_command[0]) == 1, prompt
+                    if msg is ask_msg:
+                        assert "line-2 command prefix" in prompt and "answer" in prompt and "--answer-to msg-ask-1" in prompt, prompt
+                    elif msg is sys_msg:
+                        assert "--to system" not in prompt, prompt
+                    else:
+                        assert "line-2 command prefix" in prompt and "group messages" in prompt and "group read" in prompt and "message show" not in prompt, prompt
+
+                # RUN_STATE_CANCELLING raises a busy AdapterError without calling send-message.
                 cli.reset_mock()
-                server.mode = mode
-                adapter.inject(msg)
-                assert cli.call_count == 1, cli.call_args_list
-                call_args = cli.call_args[0][0]
-                assert call_args[0] == "send-message" and call_args[2] == CONVERSATION, call_args
-                prompt = call_args[3]
-                assert msg["message_id"] in prompt and PRIVATE_TEXT not in prompt, prompt
-                if msg is ask_msg:
-                    assert "answer" in prompt and "--answer-to msg-ask-1" in prompt, prompt
-                elif msg is sys_msg:
-                    assert "--to system" not in prompt, prompt
+                server.mode = "cancelling"
+                try:
+                    adapter.inject(ask_msg)
+                except AdapterError as exc:
+                    assert "busy" in str(exc).lower(), exc
                 else:
-                    assert "group messages" in prompt and "group read" in prompt, prompt
+                    raise AssertionError("expected busy error for RUN_STATE_CANCELLING")
+                assert cli.call_count == 0
 
-            # RUN_STATE_CANCELLING raises a busy AdapterError without calling send-message.
-            cli.reset_mock()
-            server.mode = "cancelling"
-            try:
+                # 404 not_found raises AdapterError without calling send-message.
+                server.mode = "not_found"
+                try:
+                    adapter.inject(ask_msg)
+                except AdapterError as exc:
+                    assert "not found" in str(exc).lower(), exc
+                else:
+                    raise AssertionError("expected not found error")
+                assert cli.call_count == 0
+
+                # unimplemented falls back to `agentapi get-conversation-metadata` before send-message.
+                server.mode = "unimplemented"
                 adapter.inject(ask_msg)
-            except AdapterError as exc:
-                assert "busy" in str(exc).lower(), exc
-            else:
-                raise AssertionError("expected busy error for RUN_STATE_CANCELLING")
-            assert cli.call_count == 0
+                assert [c[0][0][0] for c in cli.call_args_list] == ["get-conversation-metadata", "send-message"]
 
-            # 404 not_found raises AdapterError without calling send-message.
-            server.mode = "not_found"
-            try:
-                adapter.inject(ask_msg)
-            except AdapterError as exc:
-                assert "not found" in str(exc).lower(), exc
-            else:
-                raise AssertionError("expected not found error")
-            assert cli.call_count == 0
+                # Bad CSRF token fails auth before calling send-message.
+                cli.reset_mock()
+                server.mode = "idle"
+                adapter.csrf_token = "wrong-token"
+                try:
+                    adapter.inject(ask_msg)
+                except AdapterError as exc:
+                    assert "authentication failed" in str(exc).lower(), exc
+                else:
+                    raise AssertionError("expected authentication error")
+                assert cli.call_count == 0
 
-            # unimplemented falls back to `agentapi get-conversation-metadata` before send-message.
-            server.mode = "unimplemented"
-            adapter.inject(ask_msg)
-            assert [c[0][0][0] for c in cli.call_args_list] == ["get-conversation-metadata", "send-message"]
+                # Neither the HTTP client nor the agentapi fallback can follow a redirect.
+                adapter.csrf_token = CSRF_SECRET
+                server.mode = "redirect"
+                before = len(server.requests)
+                try:
+                    adapter.inject(ask_msg)
+                except AdapterError as exc:
+                    assert "redirect" in str(exc), exc
+                else:
+                    raise AssertionError("expected redirect rejection")
+                assert cli.call_count == 0 and len(server.requests) == before + 1, server.requests[before:]
 
-            # Bad CSRF token fails auth before calling send-message.
-            cli.reset_mock()
-            server.mode = "idle"
-            adapter.csrf_token = "wrong-token"
-            try:
-                adapter.inject(ask_msg)
-            except AdapterError as exc:
-                assert "authentication failed" in str(exc).lower(), exc
-            else:
-                raise AssertionError("expected authentication error")
-            assert cli.call_count == 0
-
-            # Neither the HTTP client nor the agentapi fallback can follow a redirect.
-            adapter.csrf_token = CSRF_SECRET
-            server.mode = "redirect"
-            before = len(server.requests)
-            try:
-                adapter.inject(ask_msg)
-            except AdapterError as exc:
-                assert "redirect" in str(exc), exc
-            else:
-                raise AssertionError("expected redirect rejection")
-            assert cli.call_count == 0 and len(server.requests) == before + 1, server.requests[before:]
-
-            server.mode = "idle"
-            cli.side_effect = subprocess.TimeoutExpired(["agentapi", "send-message"], 30)
-            try:
-                adapter.inject(ask_msg)
-            except DeliveryUnknownError:
-                pass
-            else:
-                raise AssertionError("send-message timeout should leave an unknown outcome")
+                server.mode = "idle"
+                cli.side_effect = subprocess.TimeoutExpired(["agentapi", "send-message"], 30)
+                try:
+                    adapter.inject(ask_msg)
+                except DeliveryUnknownError:
+                    pass
+                else:
+                    raise AssertionError("send-message timeout should leave an unknown outcome")
 
 
 def run(root: Path, server: FakeConversationServer) -> None:
@@ -416,9 +422,36 @@ def run(root: Path, server: FakeConversationServer) -> None:
         assert args[:3] == ["send-message", "--title=agent-bus: sender", CONVERSATION], args
         prompt = args[3]
         assert first in prompt and PRIVATE_TEXT not in prompt, prompt
+        assert "line-2 command prefix" in prompt, prompt
         read_command = shlex.split(prompt.splitlines()[1])
-        msg = subprocess.run(read_command, cwd=target_cwd, capture_output=True, text=True, timeout=5, check=True)
-        assert json.loads(json.loads(msg.stdout)["message"]["payload"])["text"] == PRIVATE_TEXT
+        assert Path(read_command[0]).parent == (bus_home / "run").resolve(), read_command
+        assert Path(read_command[0]).name.startswith("bus-"), read_command
+        assert prompt.count(read_command[0]) == 1, prompt
+        hostile_env = {
+            **os.environ,
+            "AGENT_BUS_HOME": "/nonexistent/home",
+            "AGENT_BUS_DB": "/nonexistent/db.sqlite",
+            "AGENT_BUS_TOKEN_DIR": "/nonexistent/tokens",
+            "AGENT_BUS_TOKEN_FILE": "/nonexistent/agent.token",
+        }
+        msg = subprocess.run(read_command, cwd=target_cwd, env=hostile_env, capture_output=True, text=True, timeout=5, check=True)
+        ask_data = json.loads(msg.stdout)["message"]
+        assert json.loads(ask_data["payload"])["text"] == PRIVATE_TEXT
+        aprefix = read_command[: read_command.index("message")]
+        ans = subprocess.run(
+            [
+                *aprefix, "answer",
+                "--thread-id", ask_data["thread_id"],
+                "--from", "receiver",
+                "--to", ask_data["from_agent"],
+                "--answer-to", first,
+                "--idempotency-key", f"reply-{first}",
+                "--text", "pong via line-2 prefix",
+            ],
+            cwd=target_cwd, env=hostile_env, capture_output=True, text=True, timeout=5, check=True,
+        )
+        ans_data = json.loads(ans.stdout)
+        assert ans_data["ok"] is True and ans_data["type"] == "answer", ans_data
 
         # Group digest delivery also works through AntigravityAdapter.
         run_cli("group", "create", "--from", "sender", "--group-id", "agy-room", "--topic", "demo", "--rate-seconds", "0")
@@ -434,6 +467,20 @@ def run(root: Path, server: FakeConversationServer) -> None:
             raise AssertionError(notifier_log.read_text())
         digest_prompt = calls[1]["args"][3]
         assert "group-digest-agy-room-1-receiver" in digest_prompt and "group messages" in digest_prompt, digest_prompt
+        assert "line-2 command prefix" in digest_prompt, digest_prompt
+        assert "message show" not in digest_prompt and "hello antigravity group" not in digest_prompt, digest_prompt
+        group_cmd = shlex.split(digest_prompt.splitlines()[1])
+        assert group_cmd[0] == read_command[0] and digest_prompt.count(group_cmd[0]) == 1, digest_prompt
+        grp = subprocess.run(group_cmd, cwd=target_cwd, env=hostile_env, capture_output=True, text=True, timeout=5, check=True)
+        grp_data = json.loads(grp.stdout)
+        assert json.loads(grp_data["messages"][0]["payload"])["text"] == "hello antigravity group"
+        gprefix = group_cmd[: group_cmd.index("group")]
+        gread = subprocess.run(
+            [*gprefix, "group", "read", "--group-id", "agy-room", "--agent-id", "receiver", "--seq", str(grp_data["served_through_seq"])],
+            cwd=target_cwd, env=hostile_env, capture_output=True, text=True, timeout=5, check=True,
+        )
+        gread_data = json.loads(gread.stdout)
+        assert gread_data["ok"] is True and gread_data["last_read_seq"] == 1, gread_data
 
         # A lost receipt stores the synthetic digest in the DLQ once across restarts.
         uncertain_id = "group-digest-agy-uncertain-1-receiver"
@@ -504,6 +551,7 @@ def probe_rediscover_unit() -> None:
         root = Path(tmp)
         daemon_dir = root / "daemon"
         daemon_dir.mkdir()
+        unit_run = root / "run"
         with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": ""}, clear=False):
             assert resolve_daemon_dir() is None
         with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": str(daemon_dir)}, clear=False):
@@ -627,7 +675,7 @@ def probe_rediscover_unit() -> None:
             # 0) Startup explicit rediscovery replaces stale address + missing token as a pair.
             with patch.dict(
                 os.environ,
-                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address},
+                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address, "AGENT_BUS_RUN_DIR": str(unit_run)},
                 clear=False,
             ):
                 os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
@@ -642,7 +690,11 @@ def probe_rediscover_unit() -> None:
             # 1) Unpinned adapter hot-switches on 401 unauthenticated and delivers with new token.
             with patch.dict(
                 os.environ,
-                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address, "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                {
+                    "ANTIGRAVITY_LS_ADDRESS": srv_old.address,
+                    "ANTIGRAVITY_CSRF_TOKEN": "tok-stale",
+                    "AGENT_BUS_RUN_DIR": str(unit_run),
+                },
                 clear=False,
             ):
                 os.environ.pop("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS", None)
@@ -658,7 +710,11 @@ def probe_rediscover_unit() -> None:
             # 2) Explicit disable refuses recovery on 401.
             with patch.dict(
                 os.environ,
-                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address, "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                {
+                    "ANTIGRAVITY_LS_ADDRESS": srv_old.address,
+                    "ANTIGRAVITY_CSRF_TOKEN": "tok-stale",
+                    "AGENT_BUS_RUN_DIR": str(unit_run),
+                },
                 clear=False,
             ):
                 with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
@@ -681,7 +737,11 @@ def probe_rediscover_unit() -> None:
             (daemon_dir / "hub_target.json").unlink()
             with patch.dict(
                 os.environ,
-                {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}", "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                {
+                    "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}",
+                    "ANTIGRAVITY_CSRF_TOKEN": "tok-stale",
+                    "AGENT_BUS_RUN_DIR": str(unit_run),
+                },
                 clear=False,
             ):
                 with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:

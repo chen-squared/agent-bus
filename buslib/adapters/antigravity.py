@@ -6,20 +6,17 @@ import ipaddress
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
-from ..config import BUS_HOME, TOKEN_DIR
-from ..db import db_path
 from .base import AdapterError, DeliveryUnknownError, TransientAdapterError, is_transient_error, native_send_error
+from .wake import WakeBusCommand, format_wake_prompt
 
 _LS_ADDR_RE = re.compile(r"^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\]):[0-9]{1,5}$")
 _STRIP_ENV_VARS = (
@@ -606,17 +603,11 @@ class AntigravityAdapter:
 
         # The target Antigravity conversation can have a different cwd, PATH,
         # or AGENT_BUS_HOME from the notifier.
-        source_cli = Path(__file__).resolve().parents[2] / "bus.py"
-        entrypoint = [str(source_cli)] if source_cli.is_file() else ["-m", "buslib.cli"]
-        token_file = os.environ.get("AGENT_BUS_TOKEN_FILE")
-        token_dir = Path(os.environ.get("AGENT_BUS_TOKEN_DIR") or TOKEN_DIR).expanduser().resolve()
-        bus_env = ["env"]
-        if not token_file:
-            bus_env += ["-u", "AGENT_BUS_TOKEN_FILE"]
-        bus_env += [f"AGENT_BUS_HOME={BUS_HOME}", f"AGENT_BUS_TOKEN_DIR={token_dir}"]
-        if token_file:
-            bus_env.append(f"AGENT_BUS_TOKEN_FILE={Path(token_file).expanduser().resolve()}")
-        self.bus_command = [*bus_env, sys.executable, *entrypoint, "--db", str(db_path())]
+        self.wake_bus = WakeBusCommand()
+
+    @property
+    def bus_command(self) -> list[str]:
+        return self.wake_bus.command()
 
     def _run(self, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -713,59 +704,7 @@ class AntigravityAdapter:
             raise exc_obj
 
     def _format_prompt(self, message: dict[str, Any]) -> str:
-        message_id = message["message_id"]
-        agent_id = message["to_agent"]
-        thread_id = message["thread_id"]
-        from_agent = message["from_agent"]
-        message_type = message.get("message_type") or "text"
-
-        read = shlex.join([*self.bus_command, "message", "show", "--agent-id", agent_id, "--message-id", message_id])
-        prompt = (
-            f"An agent-bus message arrived for {agent_id} from {from_agent} (thread {thread_id}). "
-            f"Read message {message_id} with:\n{read}"
-        )
-        if message_id.startswith("group-digest-"):
-            group = shlex.join([
-                *self.bus_command, "group", "messages", "--group-id", thread_id, "--agent-id", agent_id,
-            ])
-            prompt += (
-                f"\nRead the unread group messages with:\n{group}\n"
-                f"Use the same bus command with `group read --group-id {shlex.quote(thread_id)} "
-                f"--agent-id {shlex.quote(agent_id)} --seq <served_through_seq>` for each page you read "
-                f"(or `group catch-up`), and `group send --from {shlex.quote(agent_id)} "
-                f"--group-id {shlex.quote(thread_id)} --text '...'` if a reply is needed."
-            )
-        elif message_type == "system" or from_agent == "system":
-            prompt += "\nHandle this agent-bus system notice once."
-        elif message_type == "ask":
-            reply_cmd = shlex.join([
-                *self.bus_command, "answer",
-                "--thread-id", thread_id,
-                "--from", agent_id,
-                "--to", from_agent,
-                "--answer-to", message_id,
-                "--idempotency-key", f"reply-{message_id}",
-                "--text", "<your reply>",
-            ])
-            prompt += (
-                "\nHandle this ask once. Do NOT reply only in chat; send your answer over agent-bus with:\n"
-                f"{reply_cmd}"
-            )
-        else:
-            reply_cmd = shlex.join([
-                *self.bus_command, "send",
-                "--thread-id", thread_id,
-                "--from", agent_id,
-                "--to", from_agent,
-                "--idempotency-key", f"reply-{message_id}",
-                "--text", "<your reply>",
-            ])
-            prompt += (
-                "\nHandle this message once. If a reply is needed, reply over agent-bus (not only in chat) with:\n"
-                f"{reply_cmd}\n"
-                "Use `answer` instead of `send` if answering an ask."
-            )
-        return prompt
+        return format_wake_prompt(self.wake_bus.command(), message)
 
     def inject(self, message: dict[str, Any]) -> None:
         self._check_target()

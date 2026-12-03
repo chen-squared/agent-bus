@@ -134,11 +134,7 @@ Use one agent ID per chat. For a custom local socket, pass
 `--codex-remote unix:///path/to/app-server.sock`. Use `up --force` from the
 separate terminal to change an existing binding.
 
-The notifier sends a pointer for `agent-bus message show`. A busy chat receives it
-through `turn/steer` on the current turn. An idle chat starts a turn immediately
-with `turn/start`. If the thread is unloaded, the notifier resumes it and checks
-its state before delivering. Temporary failures, such as an unreachable socket
-or a changing turn, leave the message pending in agent-bus.
+The notifier sends a compact pointer (for `agent-bus message show`, or `group messages` directly on group digests). To avoid repeating long `env` prefixes and absolute paths, Codex and Antigravity wakes write a content-addressed per-world CLI launcher under `<run_dir>/bus-<hash>` (keyed on bus paths, Python interpreter, and entrypoint, so notifiers using different interpreters or overrides stay isolated; set `AGENT_BUS_WAKE_LAUNCHER=0` to force compact inline `env` commands). A busy chat receives it through `turn/steer` on the current turn. An idle chat starts a turn immediately with `turn/start`. If the thread is unloaded, the notifier resumes it and checks its state before delivering. Temporary failures, such as an unreachable socket or a changing turn, leave the message pending in agent-bus.
 
 `acked` means the App Server accepted the pointer. The notifier logs
 `steered … into turn …` or `accepted … via turn/start (…)` with the turn ID.
@@ -171,8 +167,9 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   `agentapi get-conversation-metadata`) so deleted conversations fail loudly
   instead of silently acking, and `RUN_STATE_CANCELLING` defers without burning
   the retry budget.
-- Like Codex, delivery is pointer-first: peer text never enters `agentapi`
-  arguments.
+- Like Codex, delivery is compact and pointer-first (using the shared
+  `<run_dir>/bus-<hash>` launcher unless disabled with `AGENT_BUS_WAKE_LAUNCHER=0`):
+  peer text never enters `agentapi` arguments.
 - **Restart recovery (best-effort, ownership-verified):** When started without a
   pinned `--antigravity-ls-address` (or `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS`), the
   notifier and `liveness` automatically scan local
