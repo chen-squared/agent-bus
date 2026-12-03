@@ -172,9 +172,23 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   instead of silently acking, and `RUN_STATE_CANCELLING` defers without burning
   the retry budget.
 - Like Codex, delivery is pointer-first: peer text never enters `agentapi`
-  arguments. If Antigravity restarts and changes `ANTIGRAVITY_LS_ADDRESS` or
-  `ANTIGRAVITY_CSRF_TOKEN`, restart the notifier with `agent-bus up ... --force`.
-  The running notifier stays online if the replacement fails its startup checks.
+  arguments.
+- **Restart recovery (best-effort, ownership-verified):** When started without a
+  pinned `--antigravity-ls-address` (or `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS`), the
+  notifier and `liveness` automatically scan local
+  `~/.gemini/antigravity/daemon/*.json` (`$ANTIGRAVITY_APP_DATA_DIR/daemon`,
+  overridable via `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR`) on `unreachable` or
+  `401 unauthenticated` failures, verify which live language server owns
+  `--session-id` via `GetConversation`, and hot-switch `ls_address` + CSRF
+  token in memory. Pinning `--antigravity-ls-address` disables automatic
+  rediscovery unless `--antigravity-rediscover` (or
+  `AGENT_BUS_ANTIGRAVITY_REDISCOVER=1`) is passed; `--no-antigravity-rediscover`
+  (or `=0`) disables it explicitly. Passing `--antigravity-rediscover` also allows
+  `up` to discover a running server at startup without `ANTIGRAVITY_LS_ADDRESS`
+  or `ANTIGRAVITY_CSRF_TOKEN`. Note that `daemon/*.json` is an internal
+  Antigravity format, so manual `agent-bus up ... --force` remains the
+  fallback if an Antigravity build changes it. The running notifier stays
+  online if a replacement fails its startup checks.
 - If the target Antigravity conversation runs shell commands in Standard
   Sandbox mode, start the notifier with a Python (>= 3.10) accessible inside
   the workspace sandbox and keep `AGENT_BUS_HOME` inside the workspace or `/tmp`

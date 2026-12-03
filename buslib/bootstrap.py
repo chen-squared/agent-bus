@@ -26,9 +26,13 @@ from typing import Any
 
 from .adapters.antigravity import (
     antigravity_conversation_id,
+    discover_antigravity_daemon,
+    env_antigravity_rediscover,
     normalize_ls_address,
     probe_antigravity_session,
+    resolve_antigravity_rediscover,
     resolve_csrf_token,
+    resolve_daemon_dir,
 )
 from .adapters.codex import codex_thread_id
 from .agents import cmd_register, resolve_opencode_cli
@@ -335,6 +339,8 @@ def _notifier_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--codex-remote", args.codex_remote]
     if args.adapter == "antigravity" and args.antigravity_ls_address:
         argv += ["--antigravity-ls-address", args.antigravity_ls_address]
+    if args.adapter == "antigravity" and getattr(args, "antigravity_rediscover", None) is not None:
+        argv += ["--antigravity-rediscover" if args.antigravity_rediscover else "--no-antigravity-rediscover"]
     if args.cwd:
         argv += ["--cwd", args.cwd]
     if args.poll is not None:
@@ -504,15 +510,46 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
     if adapter == "codex":
         args.session_id = codex_thread_id(args.session_id)
+    ag_csrf = ""
+    ag_pinned = False
+    ag_configured_ls_address: str | None = None
+    ag_discovered_probe: dict[str, Any] | None = None
     if adapter == "antigravity":
         args.session_id = antigravity_conversation_id(args.session_id)
-        args.antigravity_ls_address = normalize_ls_address(args.antigravity_ls_address)
+        cli_ls_raw = (args.antigravity_ls_address or "").strip()
+        env_pin_raw = (os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        ag_pinned_raw = cli_ls_raw or env_pin_raw
+        ag_pinned = bool(ag_pinned_raw)
+        ag_configured_ls_address = normalize_ls_address(ag_pinned_raw) if ag_pinned else None
+        explicit_rediscover = args.antigravity_rediscover is True or (
+            args.antigravity_rediscover is None and env_antigravity_rediscover() is True
+        )
+        args.antigravity_rediscover = resolve_antigravity_rediscover(
+            args.antigravity_rediscover,
+            pinned_ls_address=ag_pinned,
+        )
+        args.antigravity_ls_address = (
+            ag_configured_ls_address if ag_pinned else normalize_ls_address(None)
+        )
+        ag_csrf = resolve_csrf_token()
+        if (not args.antigravity_ls_address or not ag_csrf) and explicit_rediscover:
+            found = discover_antigravity_daemon(args.session_id, cli_path=args.cli)
+            if found is None:
+                daemon_location = resolve_daemon_dir()
+                where = str(daemon_location) if daemon_location is not None else "disabled"
+                raise SystemExit(
+                    f"error: could not discover a running Antigravity language server "
+                    f"for conversation {args.session_id} (checked {where})"
+                )
+            args.antigravity_ls_address = found["ls_address"]
+            ag_csrf = found["csrf_token"]
+            ag_discovered_probe = found["probe"]
         if not args.antigravity_ls_address:
             raise SystemExit(
                 "error: ANTIGRAVITY_LS_ADDRESS is required for the antigravity adapter "
                 "(start from Antigravity or pass --antigravity-ls-address)"
             )
-        if not resolve_csrf_token():
+        if not ag_csrf:
             raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
     if adapter == "tmux" and not args.tmux_target:
         raise SystemExit("error: --tmux-target is required for the tmux adapter")
@@ -541,11 +578,31 @@ def cmd_up(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     elif adapter == "antigravity":
-        session_probe = probe_antigravity_session(
-            args.session_id,
-            ls_address=args.antigravity_ls_address,
-            cli_path=args.cli,
-        )
+        if ag_discovered_probe is not None:
+            session_probe = ag_discovered_probe
+        else:
+            session_probe = probe_antigravity_session(
+                args.session_id,
+                ls_address=args.antigravity_ls_address,
+                csrf_token=ag_csrf,
+                cli_path=args.cli,
+                allow_rediscover=False,
+            )
+            if (
+                not session_probe.get("ok")
+                and session_probe.get("code") in {"unreachable", "unauthenticated"}
+                and args.antigravity_rediscover
+            ):
+                found = discover_antigravity_daemon(
+                    args.session_id,
+                    exclude_address=args.antigravity_ls_address,
+                    exclude_csrf_token=ag_csrf,
+                    cli_path=args.cli,
+                )
+                if found is not None:
+                    args.antigravity_ls_address = found["ls_address"]
+                    ag_csrf = found["csrf_token"]
+                    session_probe = found["probe"]
         if args.verify_session:
             if not session_probe.get("ok"):
                 raise SystemExit(
@@ -561,6 +618,8 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     env = _child_env(args.agent_id)
     env["AGENT_BUS_CWD"] = args.cwd
+    if adapter == "antigravity" and ag_csrf:
+        env["ANTIGRAVITY_CSRF_TOKEN"] = ag_csrf
     existing = _find_notifier(args.agent_id)
     if existing is not None and not args.force:
         if adapter in {"codex", "antigravity"}:
@@ -574,10 +633,38 @@ def cmd_up(args: argparse.Namespace) -> int:
                     binding.get("adapter"), binding.get("session_id"), binding.get("codex_remote"),
                 ) if isinstance(binding, dict) else None
             else:
-                expected = (adapter, args.session_id, args.antigravity_ls_address)
-                actual = (
-                    binding.get("adapter"), binding.get("session_id"), binding.get("antigravity_ls_address"),
-                ) if isinstance(binding, dict) else None
+                expected_bind_addr = (
+                    ag_configured_ls_address
+                    if ag_pinned
+                    else (None if args.antigravity_rediscover else args.antigravity_ls_address)
+                )
+                expected = (
+                    adapter,
+                    args.session_id,
+                    ag_pinned,
+                    expected_bind_addr,
+                    bool(args.antigravity_rediscover),
+                )
+                if isinstance(binding, dict):
+                    actual_pinned = bool(binding.get("antigravity_pinned"))
+                    actual_rediscover = bool(binding.get("antigravity_rediscover"))
+                    if actual_pinned:
+                        actual_bind_addr = (
+                            binding.get("antigravity_configured_ls_address")
+                            if "antigravity_configured_ls_address" in binding
+                            else binding.get("antigravity_ls_address")
+                        )
+                    else:
+                        actual_bind_addr = None if actual_rediscover else binding.get("antigravity_ls_address")
+                    actual = (
+                        binding.get("adapter"),
+                        binding.get("session_id"),
+                        actual_pinned,
+                        actual_bind_addr,
+                        actual_rediscover,
+                    )
+                else:
+                    actual = None
             if actual != expected:
                 raise SystemExit("error: this agent already has a different notifier binding; use a distinct agent ID or up --force")
         daemon = _start_daemon(args, args.cwd, env) if args.daemon else None
@@ -622,6 +709,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
+            "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
+            "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
+            "antigravity_rediscover": args.antigravity_rediscover if adapter == "antigravity" else None,
             "cwd": args.cwd,
             "pid": os.getpid(),
             "pid_file": str(_notifier_pid_path(args.agent_id)),
@@ -631,11 +721,19 @@ def cmd_up(args: argparse.Namespace) -> int:
         }
         pid_path = Path(record["pid_file"])
         old_argv = sys.argv
+        had_fg_csrf = "ANTIGRAVITY_CSRF_TOKEN" in os.environ
+        old_fg_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         try:
+            if adapter == "antigravity" and ag_csrf:
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = ag_csrf
             sys.argv = ["agent-bus-notifier", *_notifier_argv(args)[3:]]
             return notifier_main(on_start=lambda: _write_pid(pid_path, record))
         finally:
             sys.argv = old_argv
+            if had_fg_csrf and old_fg_csrf is not None:
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_fg_csrf
+            elif not had_fg_csrf:
+                os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
             if _read_pid(pid_path) == record["pid"]:
                 _remove_pid(pid_path)
 
@@ -650,6 +748,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
+            "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
+            "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
+            "antigravity_rediscover": args.antigravity_rediscover if adapter == "antigravity" else None,
             "cwd": args.cwd,
         },
         cwd=args.cwd,

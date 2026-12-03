@@ -88,8 +88,13 @@ agent-bus up --agent-id <id> --adapter antigravity \
 The notifier verifies the target conversation via
 `ConversationService/GetConversation` and delivers pointer prompts via
 `agentapi send-message` (waking idle conversations and injecting mid-turn into
-running ones). If Antigravity restarts and changes `ANTIGRAVITY_LS_ADDRESS` or
-`ANTIGRAVITY_CSRF_TOKEN`, restart the notifier with `agent-bus up ... --force`.
+running ones). Unless `--antigravity-ls-address` is pinned (or
+`--no-antigravity-rediscover` is passed), `unreachable`/`401` failures
+best-effort rediscover the new port/CSRF from local
+`~/.gemini/antigravity/daemon/*.json` after verifying `--session-id` ownership;
+if that fails, restart the notifier with `agent-bus up ... --force`. Pass
+`--antigravity-rediscover` to also resolve port/CSRF at startup without env
+vars (depends on internal `daemon/*.json`).
 
 For a command adapter (Claude Code or a custom hook):
 

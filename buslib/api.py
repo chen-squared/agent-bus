@@ -114,6 +114,7 @@ class Bus:
         notify_cmd: str | None = None,
         codex_remote: str | None = None,
         antigravity_ls_address: str | None = None,
+        antigravity_rediscover: bool | None = None,
         cwd: str | None = None,
         daemon: bool = False,
         daemon_port: int = 8780,
@@ -143,6 +144,10 @@ class Bus:
             argv += ["--codex-remote", codex_remote]
         if antigravity_ls_address:
             argv += ["--antigravity-ls-address", antigravity_ls_address]
+        if antigravity_rediscover is True:
+            argv += ["--antigravity-rediscover"]
+        elif antigravity_rediscover is False:
+            argv += ["--no-antigravity-rediscover"]
         if cwd:
             argv += ["--cwd", cwd]
         if display_name:

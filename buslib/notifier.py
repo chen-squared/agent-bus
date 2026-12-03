@@ -240,6 +240,7 @@ def main(*, on_start: Callable[[], None] | None = None) -> int:
     parser.add_argument("--cli", default=os.environ.get("AGENT_BUS_CLI"))
     parser.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"))
     parser.add_argument("--antigravity-ls-address", default=None)
+    parser.add_argument("--antigravity-rediscover", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--cwd", default=os.environ.get("AGENT_BUS_CWD", os.getcwd()), help="working directory for the adapter (default: current directory)")
     parser.add_argument("--poll", type=float, default=_env_float("AGENT_BUS_POLL", 1.0))
     parser.add_argument("--heartbeat", type=float, default=_env_float("AGENT_BUS_HEARTBEAT", 5.0))
@@ -279,7 +280,13 @@ def _build_adapter(args: argparse.Namespace, session_id: str | None) -> Adapter:
     if adapter_kind == "antigravity":
         if not session_id:
             raise SystemExit("error: --session-id or registered conversation UUID required for antigravity adapter")
-        return AntigravityAdapter(session_id, args.cli, args.cwd, args.antigravity_ls_address)
+        return AntigravityAdapter(
+            session_id,
+            args.cli,
+            args.cwd,
+            args.antigravity_ls_address,
+            allow_rediscover=args.antigravity_rediscover,
+        )
     if adapter_kind == "tmux":
         if not args.tmux_target:
             raise SystemExit("error: --tmux-target required for tmux adapter")

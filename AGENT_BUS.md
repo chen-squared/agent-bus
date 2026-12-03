@@ -261,7 +261,7 @@ Adapters:
 
 - `opencode`: uses `opencode api session.prompt` (reference implementation).
 - `codex`: starts an idle turn or steers the active turn through the shared App Server. It resumes an unloaded thread and rechecks its state before delivery. See [Codex wake](README.md#codex-wake) for setup.
-- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message`. See [Antigravity wake](README.md#antigravity-wake) for setup.
+- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (hot-switches port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
 - `command`: runs `AGENT_NOTIFY_CMD` / `--notify-cmd`, subject to quoting needs. Preferred generic path; let the agent monitor an inbox file or hook.
 - `tmux`: uses tmux send-keys; checks idle before injecting (final fallback only; less reliable because terminal injection can race typing).
 
@@ -274,6 +274,8 @@ Environment variables:
 - `AGENT_BUS_CODEX_REMOTE` optional Codex app-server endpoint
 - `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_LS_ADDRESS` Antigravity language server `host:port`
 - `ANTIGRAVITY_CSRF_TOKEN` Antigravity language server CSRF token (env only, never logged)
+- `AGENT_BUS_ANTIGRAVITY_REDISCOVER` `1`/`0` override for Antigravity `daemon/*.json` rediscovery on `unreachable`/`401` (default: enabled unless LS address is pinned)
+- `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` override Antigravity `daemon/*.json` directory (empty string disables)
 - `TMUX_TARGET` tmux pane
 - `AGENT_NOTIFY_CMD` generic command template
   Placeholders: `{agent_id}`, `{session_id}`, `{from_agent}`, `{message_id}`,

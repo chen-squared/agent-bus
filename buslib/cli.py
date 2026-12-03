@@ -67,6 +67,12 @@ def main() -> int:
     p.add_argument("--cli", default=None, help="OpenCode or Antigravity agentapi CLI path (default: autodetect)")
     p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="Codex app-server endpoint on the recipient's host (default: local Codex)")
     p.add_argument("--antigravity-ls-address", default=None, help="Antigravity language server host:port (default: ANTIGRAVITY_LS_ADDRESS)")
+    p.add_argument(
+        "--antigravity-rediscover",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="rediscover Antigravity port/CSRF from daemon/*.json on unreachable/401 (default: on unless --antigravity-ls-address is pinned)",
+    )
     p.add_argument("--cwd", default=os.environ.get("AGENT_BUS_CWD"), help="adapter working directory (default: current directory)")
     p.add_argument("--display-name")
     p.add_argument("--model-tier")

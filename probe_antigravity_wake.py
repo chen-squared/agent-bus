@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -17,8 +18,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from buslib.adapters.antigravity import AntigravityAdapter, normalize_ls_address
-from buslib.adapters.base import AdapterError, DeliveryUnknownError
+from buslib.adapters.antigravity import (
+    AntigravityAdapter,
+    discover_antigravity_daemon,
+    env_antigravity_rediscover,
+    normalize_ls_address,
+    resolve_antigravity_rediscover,
+    resolve_daemon_dir,
+)
+from buslib.adapters.base import AdapterError, DeliveryUnknownError, TransientAdapterError
 
 HERE = Path(__file__).resolve().parent
 CONVERSATION = "d943d26f-c0ac-40a7-af9a-75b59338a3c7"
@@ -28,6 +36,7 @@ CSRF_SECRET = "probe-csrf-secret-value"
 PRIVATE_TEXT = "private payload with shell syntax: $(must-not-run)"
 
 STUB = """
+import hashlib
 import json
 import os
 import sys
@@ -50,6 +59,7 @@ record = {
     'args': args,
     'ls_address': os.environ.get('ANTIGRAVITY_LS_ADDRESS'),
     'csrf_present': os.environ.get('ANTIGRAVITY_CSRF_TOKEN') == os.environ.get('AGY_PROBE_CSRF'),
+    'csrf_sha256': hashlib.sha256((os.environ.get('ANTIGRAVITY_CSRF_TOKEN') or '').encode()).hexdigest(),
     'stripped_conv': 'ANTIGRAVITY_CONVERSATION_ID' not in os.environ,
     'stripped_traj': 'ANTIGRAVITY_TRAJECTORY_ID' not in os.environ,
     'stripped_meta': 'ANTIGRAVITY_SOURCE_METADATA' not in os.environ,
@@ -65,8 +75,10 @@ print(json.dumps({'response': {'sendMessage': {'recipientId': args[-2] if len(ar
 
 
 class FakeConversationServer:
-    def __init__(self) -> None:
+    def __init__(self, csrf_token: str = CSRF_SECRET, conversations: set[str] | None = None) -> None:
         self.mode = "idle"
+        self.csrf_token = csrf_token
+        self.conversations = set(conversations) if conversations is not None else {CONVERSATION, SECOND_CONVERSATION}
         self.requests: list[dict] = []
         outer = self
 
@@ -83,11 +95,11 @@ class FakeConversationServer:
                 raw = self.rfile.read(length).decode("utf-8", errors="replace")
                 body = json.loads(raw) if raw else {}
                 token = self.headers.get("x-antigravity-csrf-token", "")
-                outer.requests.append({"path": self.path, "body": body, "csrf_ok": token == CSRF_SECRET})
+                outer.requests.append({"path": self.path, "body": body, "csrf_ok": token == outer.csrf_token})
                 if self.path != "/product.v1.ConversationService/GetConversation":
                     self._send(404, {"code": "unimplemented", "message": "unknown path"})
                     return
-                if token != CSRF_SECRET:
+                if token != outer.csrf_token:
                     self._send(401, {"code": "unauthenticated", "message": "invalid CSRF token"})
                     return
                 if outer.mode == "redirect":
@@ -98,8 +110,11 @@ class FakeConversationServer:
                 if outer.mode == "unimplemented":
                     self._send(404, {"code": "unimplemented", "message": "method not implemented"})
                     return
+                if outer.mode == "empty_200":
+                    self._send(200, {})
+                    return
                 conv_id = body.get("conversationId")
-                if conv_id not in {CONVERSATION, SECOND_CONVERSATION} or outer.mode == "not_found":
+                if conv_id not in outer.conversations or outer.mode == "not_found":
                     self._send(404, {"code": "not_found", "message": f"conversation {conv_id} not found"})
                     return
                 state_map = {
@@ -457,9 +472,521 @@ def run(root: Path, server: FakeConversationServer) -> None:
         run_cli("down", "--agent-id", "receiver", "--force")
 
 
+def _write_daemon_json(path: Path, *, port: int, token: str, pid: int, mtime: float) -> None:
+    path.write_text(json.dumps({"pid": pid, "httpPort": port, "csrfToken": token, "lsVersion": "2.37.0"}))
+    os.utime(path, (mtime, mtime))
+
+
+def probe_rediscover_unit() -> None:
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait()
+    dead_pid = dead_proc.pid
+
+    with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_REDISCOVER": ""}, clear=False):
+        assert env_antigravity_rediscover() is None
+        assert resolve_antigravity_rediscover(None, pinned_ls_address=False) is True
+        assert resolve_antigravity_rediscover(None, pinned_ls_address=True) is False
+        assert resolve_antigravity_rediscover(True, pinned_ls_address=True) is True
+        assert resolve_antigravity_rediscover(False, pinned_ls_address=False) is False
+    with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_REDISCOVER": "0"}, clear=False):
+        assert env_antigravity_rediscover() is False
+        assert resolve_antigravity_rediscover(None, pinned_ls_address=False) is False
+        assert resolve_antigravity_rediscover(True, pinned_ls_address=False) is True
+    with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_REDISCOVER": "maybe"}, clear=False):
+        try:
+            env_antigravity_rediscover()
+        except SystemExit as exc:
+            assert "AGENT_BUS_ANTIGRAVITY_REDISCOVER" in str(exc)
+        else:
+            raise AssertionError("expected invalid AGENT_BUS_ANTIGRAVITY_REDISCOVER error")
+
+    with tempfile.TemporaryDirectory(prefix="bus-agy-unit-") as tmp:
+        root = Path(tmp)
+        daemon_dir = root / "daemon"
+        daemon_dir.mkdir()
+        with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": ""}, clear=False):
+            assert resolve_daemon_dir() is None
+        with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": str(daemon_dir)}, clear=False):
+            assert resolve_daemon_dir() == daemon_dir
+
+        with (
+            FakeConversationServer(csrf_token="tok-old", conversations={CONVERSATION}) as srv_old,
+            FakeConversationServer(csrf_token="tok-new", conversations={CONVERSATION}) as srv_new,
+            FakeConversationServer(csrf_token="tok-other", conversations={SECOND_CONVERSATION}) as srv_other,
+            FakeConversationServer(csrf_token="tok-empty", conversations={CONVERSATION}) as srv_empty,
+        ):
+            srv_empty.mode = "empty_200"
+            now_ts = time.time()
+            # Valid older file owning CONVERSATION
+            _write_daemon_json(
+                daemon_dir / "hub_target.json",
+                port=srv_new.httpd.server_address[1],
+                token="tok-new",
+                pid=os.getpid(),
+                mtime=now_ts - 20,
+            )
+            # Newer server returning HTTP 200 {} without id must NOT be falsely accepted.
+            _write_daemon_json(
+                daemon_dir / "hub_empty_200.json",
+                port=srv_empty.httpd.server_address[1],
+                token="tok-empty",
+                pid=os.getpid(),
+                mtime=now_ts - 12,
+            )
+            # Newer file belonging to another workspace (only SECOND_CONVERSATION)
+            _write_daemon_json(
+                daemon_dir / "hub_other.json",
+                port=srv_other.httpd.server_address[1],
+                token="tok-other",
+                pid=os.getpid(),
+                mtime=now_ts - 10,
+            )
+            # Oversized int (ValueError), deep nesting (RecursionError), corrupt JSON,
+            # overflow PID, dead PID, and symlink should all be skipped safely.
+            huge_int_path = daemon_dir / "hub_huge_int.json"
+            huge_int_path.write_text('{"httpPort": 1234, "csrfToken": "tok", "pid": ' + ("9" * 5000) + "}")
+            os.utime(huge_int_path, (now_ts - 3, now_ts - 3))
+            deep_nest_path = daemon_dir / "hub_deep_nest.json"
+            deep_nest_path.write_text(("[" * 3000) + ("]" * 3000))
+            os.utime(deep_nest_path, (now_ts - 2, now_ts - 2))
+            _write_daemon_json(
+                daemon_dir / "hub_overflow_pid.json",
+                port=srv_old.httpd.server_address[1],
+                token="tok-old",
+                pid=1 << 80,
+                mtime=now_ts - 6,
+            )
+            _write_daemon_json(
+                daemon_dir / "hub_dead.json",
+                port=srv_old.httpd.server_address[1],
+                token="tok-old",
+                pid=dead_pid,
+                mtime=now_ts - 5,
+            )
+            (daemon_dir / "hub_corrupt.json").write_text("{corrupt")
+            os.utime(daemon_dir / "hub_corrupt.json", (now_ts - 4, now_ts - 4))
+            sym_target = root / "outside.json"
+            sym_target.write_text(json.dumps({"pid": os.getpid(), "httpPort": srv_old.httpd.server_address[1], "csrfToken": "tok-old"}))
+            os.symlink(sym_target, daemon_dir / "hub_symlink.json")
+
+            found = discover_antigravity_daemon(CONVERSATION, daemon_dir=daemon_dir)
+            assert found is not None
+            assert found["ls_address"] == f"127.0.0.1:{srv_new.httpd.server_address[1]}", found
+            assert found["csrf_token"] == "tok-new"
+            assert found["probe"]["rediscovered"] is True
+            assert found["probe"]["confirmed_conversation_id"] == CONVERSATION
+
+            # unimplemented fallback via agentapi get-conversation-metadata must confirm UUID.
+            unimpl_dir = root / "unimpl_daemon"
+            unimpl_dir.mkdir()
+            with FakeConversationServer(csrf_token="tok-unimpl", conversations={CONVERSATION}) as srv_unimpl:
+                srv_unimpl.mode = "unimplemented"
+                _write_daemon_json(
+                    unimpl_dir / "hub_unimpl.json",
+                    port=srv_unimpl.httpd.server_address[1],
+                    token="tok-unimpl",
+                    pid=os.getpid(),
+                    mtime=now_ts,
+                )
+                for bad_stdout in (
+                    "",
+                    "{}",
+                    json.dumps({"response": {}}),
+                    json.dumps({"response": {"conversationMetadata": {}}}),
+                    json.dumps({"response": {"conversationMetadata": {"metadata": {"rootConversationId": SECOND_CONVERSATION}}}}),
+                ):
+                    with patch(
+                        "buslib.adapters.antigravity.subprocess.run",
+                        return_value=subprocess.CompletedProcess([], 0, bad_stdout, ""),
+                    ):
+                        assert discover_antigravity_daemon(
+                            CONVERSATION, daemon_dir=unimpl_dir, cli_prefix=["/fake/agentapi"]
+                        ) is None, bad_stdout
+                good_stdout = json.dumps(
+                    {"response": {"conversationMetadata": {"metadata": {"rootConversationId": CONVERSATION}}}}
+                )
+                with patch(
+                    "buslib.adapters.antigravity.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 0, good_stdout, ""),
+                ):
+                    found_unimpl = discover_antigravity_daemon(
+                        CONVERSATION, daemon_dir=unimpl_dir, cli_prefix=["/fake/agentapi"]
+                    )
+                    assert found_unimpl is not None and found_unimpl["ls_address"] == f"127.0.0.1:{srv_unimpl.httpd.server_address[1]}"
+
+            cli_ok = subprocess.CompletedProcess([], 0, "send-message\nget-conversation-metadata", "")
+            msg = {
+                "to_agent": "receiver",
+                "from_agent": "sender",
+                "thread_id": "thr-1",
+                "message_id": "msg-unit-recover",
+                "message_type": "ask",
+                "payload": json.dumps({"text": PRIVATE_TEXT}),
+            }
+
+            # 0) Startup explicit rediscovery replaces stale address + missing token as a pair.
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address},
+                clear=False,
+            ):
+                os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+                os.environ.pop("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS", None)
+                with patch.object(AntigravityAdapter, "_run", return_value=cli_ok):
+                    pair_adapter = AntigravityAdapter(
+                        CONVERSATION, sys.executable, str(HERE), allow_rediscover=True, daemon_dir=daemon_dir
+                    )
+                    assert pair_adapter.ls_address == f"127.0.0.1:{srv_new.httpd.server_address[1]}"
+                    assert pair_adapter.csrf_token == "tok-new"
+
+            # 1) Unpinned adapter hot-switches on 401 unauthenticated and delivers with new token.
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address, "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                clear=False,
+            ):
+                os.environ.pop("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS", None)
+                with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
+                    adapter = AntigravityAdapter(CONVERSATION, sys.executable, str(HERE), daemon_dir=daemon_dir)
+                    cli.reset_mock()
+                    assert adapter.allow_rediscover is True
+                    adapter.inject(msg)
+                    assert adapter.ls_address == f"127.0.0.1:{srv_new.httpd.server_address[1]}"
+                    assert adapter.csrf_token == "tok-new"
+                    assert cli.call_count == 1
+
+            # 2) Explicit disable refuses recovery on 401.
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_LS_ADDRESS": srv_old.address, "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                clear=False,
+            ):
+                with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
+                    pinned_adapter = AntigravityAdapter(
+                        CONVERSATION, sys.executable, str(HERE), allow_rediscover=False, daemon_dir=daemon_dir
+                    )
+                    cli.reset_mock()
+                    try:
+                        pinned_adapter.inject(msg)
+                    except AdapterError as exc:
+                        assert "authentication failed" in str(exc).lower(), exc
+                    else:
+                        raise AssertionError("expected auth failure with allow_rediscover=False")
+                    assert cli.call_count == 0
+
+            # 3) Unreachable endpoint defers with TransientAdapterError, then hot-switches once healthy.
+            dead_port = srv_old.httpd.server_address[1]
+            srv_old.httpd.shutdown()
+            srv_old.httpd.server_close()
+            (daemon_dir / "hub_target.json").unlink()
+            with patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{dead_port}", "ANTIGRAVITY_CSRF_TOKEN": "tok-stale"},
+                clear=False,
+            ):
+                with patch.object(AntigravityAdapter, "_run", return_value=cli_ok) as cli:
+                    adapter = AntigravityAdapter(CONVERSATION, sys.executable, str(HERE), daemon_dir=daemon_dir)
+                    cli.reset_mock()
+                    try:
+                        adapter.inject(msg)
+                    except TransientAdapterError as exc:
+                        assert "unreachable" in str(exc).lower(), exc
+                    else:
+                        raise AssertionError("expected TransientAdapterError while no daemon owns conversation")
+                    assert cli.call_count == 0
+
+                    # Re-add daemon in RUN_STATE_CANCELLING -> hot-switches creds, still defers as busy.
+                    srv_new.mode = "cancelling"
+                    _write_daemon_json(
+                        daemon_dir / "hub_target.json",
+                        port=srv_new.httpd.server_address[1],
+                        token="tok-new",
+                        pid=os.getpid(),
+                        mtime=time.time(),
+                    )
+                    try:
+                        adapter.inject(msg)
+                    except TransientAdapterError as exc:
+                        assert "cancelling" in str(exc).lower(), exc
+                    else:
+                        raise AssertionError("expected busy error after hot-switch to cancelling server")
+                    assert adapter.ls_address == f"127.0.0.1:{srv_new.httpd.server_address[1]}"
+                    assert adapter.csrf_token == "tok-new"
+                    assert cli.call_count == 0
+
+                    srv_new.mode = "idle"
+                    adapter.inject(msg)
+                    assert cli.call_count == 1
+
+
+def probe_rediscover_e2e(root: Path) -> None:
+    bus_home = root / "bus home"
+    daemon_dir = root / "daemon"
+    daemon_dir.mkdir()
+    calls_path = root / "calls.jsonl"
+    drop_ack_file = root / "drop-ack"
+    fake_cli = root / "fake agentapi"
+    fake_cli.write_text(f"#!{sys.executable}\n" + STUB)
+    fake_cli.chmod(0o700)
+
+    secret_v1 = "secret-v1-live"
+    secret_v2 = "secret-v2-live"
+    secret_other = "secret-other-live"
+    srv1 = FakeConversationServer(csrf_token=secret_v1, conversations={CONVERSATION})
+    srv2 = FakeConversationServer(csrf_token=secret_v2, conversations={CONVERSATION})
+    srv_other = FakeConversationServer(csrf_token=secret_other, conversations={SECOND_CONVERSATION})
+    srv1.__enter__()
+    srv2.__enter__()
+    srv_other.__enter__()
+    srv1_closed = False
+    cli = [sys.executable, str(HERE / "bus.py")]
+    env = {
+        **{
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("AGENT_BUS_", "ANTIGRAVITY_"))
+        },
+        "AGENT_BUS_HOME": str(bus_home),
+        "AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": str(daemon_dir),
+        "PYTHONPATH": str(HERE),
+        "ANTIGRAVITY_LS_ADDRESS": srv1.address,
+        "ANTIGRAVITY_CSRF_TOKEN": secret_v1,
+        "AGY_PROBE_CALLS": str(calls_path),
+        "AGY_PROBE_DROP_ACK_FILE": str(drop_ack_file),
+        "AGY_PROBE_CSRF": secret_v1,
+        "AGY_PROBE_VALID_CONV": CONVERSATION,
+    }
+
+    def run_cli(*args: str, check: bool = True, extra_env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
+        merged = dict(env)
+        if extra_env:
+            for k, v in extra_env.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
+        return subprocess.run([*cli, *args], env=merged, cwd=root, capture_output=True, text=True, timeout=15, check=check)
+
+    try:
+        run_cli("register", "--agent-id", "sender", "--agent-type", "command")
+        up_res = json.loads(
+            run_cli(
+                "up", "--agent-id", "receiver", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                "--cli", str(fake_cli), "--verify-session", "--poll", "0.05", "--outbox-flush", "0",
+            ).stdout
+        )
+        assert up_res["ok"] and up_res["notifier"]["antigravity_rediscover"] is True, up_res
+        pid_file = Path(up_res["notifier"]["pid_file"])
+        notifier_log = Path(up_res["notifier"]["log"])
+        assert secret_v1 not in pid_file.read_text()
+
+        # 1) Initial delivery hits srv1 with secret_v1.
+        m1 = json.loads(run_cli("send", "--from", "sender", "--to", "receiver", "--text", "hello v1").stdout)["message_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(bus_home / "bus.db")) as conn:
+                status = conn.execute("SELECT status FROM messages WHERE message_id=?", (m1,)).fetchone()[0]
+            if status == "acked":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(notifier_log.read_text())
+
+        # 2) Stop srv1 -> m2 stays queued with retry_count=0 (no dead-lettering during restart).
+        srv1.httpd.shutdown()
+        srv1.httpd.server_close()
+        srv1_closed = True
+        m2 = json.loads(run_cli("send", "--from", "sender", "--to", "receiver", "--text", "hello v2").stdout)["message_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(bus_home / "bus.db")) as conn:
+                row = conn.execute("SELECT status, retry_count, last_error FROM messages WHERE message_id=?", (m2,)).fetchone()
+            if row and "unreachable" in (row[2] or "").lower():
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(notifier_log.read_text())
+        assert row[:2] == ("queued", 0), row
+
+        # 3) Write srv2 (older) and decoy srv_other (newer) into daemon_dir.
+        now_ts = time.time()
+        _write_daemon_json(
+            daemon_dir / "hub_srv2.json",
+            port=srv2.httpd.server_address[1],
+            token=secret_v2,
+            pid=os.getpid(),
+            mtime=now_ts - 5,
+        )
+        _write_daemon_json(
+            daemon_dir / "hub_other.json",
+            port=srv_other.httpd.server_address[1],
+            token=secret_other,
+            pid=os.getpid(),
+            mtime=now_ts,
+        )
+        huge_int_path = daemon_dir / "hub_huge_int.json"
+        huge_int_path.write_text('{"httpPort": 1234, "csrfToken": "tok", "pid": ' + ("9" * 5000) + "}")
+        os.utime(huge_int_path, (now_ts + 2, now_ts + 2))
+        deep_nest_path = daemon_dir / "hub_deep_nest.json"
+        deep_nest_path.write_text(("[" * 3000) + ("]" * 3000))
+        os.utime(deep_nest_path, (now_ts + 3, now_ts + 3))
+
+        # Without restarting notifier, m2 should hot-switch to srv2 and ack.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(bus_home / "bus.db")) as conn:
+                status = conn.execute("SELECT status FROM messages WHERE message_id=?", (m2,)).fetchone()[0]
+            if status == "acked":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(notifier_log.read_text())
+
+        calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+        assert len(calls) == 2, calls
+        assert calls[0]["ls_address"] == srv1.address
+        assert calls[0]["csrf_sha256"] == hashlib.sha256(secret_v1.encode()).hexdigest()
+        assert calls[1]["ls_address"] == f"127.0.0.1:{srv2.httpd.server_address[1]}"
+        assert calls[1]["csrf_sha256"] == hashlib.sha256(secret_v2.encode()).hexdigest()
+
+        # 3b) Same unpinned `up` in the new session environment must be idempotent even
+        # though the notifier PID file still holds srv1's initial port; pinning must reject.
+        same_unpinned = json.loads(
+            run_cli(
+                "up", "--agent-id", "receiver", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                "--cli", str(fake_cli), "--verify-session", "--poll", "0.05", "--outbox-flush", "0",
+                extra_env={"ANTIGRAVITY_LS_ADDRESS": srv2.address, "ANTIGRAVITY_CSRF_TOKEN": secret_v2},
+            ).stdout
+        )
+        assert same_unpinned["already_running"] is True, same_unpinned
+        pin_switch = run_cli(
+            "up", "--agent-id", "receiver", "--adapter", "antigravity", "--session-id", CONVERSATION,
+            "--cli", str(fake_cli), "--antigravity-ls-address", srv2.address, "--poll", "0.05",
+            check=False,
+            extra_env={"ANTIGRAVITY_LS_ADDRESS": srv2.address, "ANTIGRAVITY_CSRF_TOKEN": secret_v2},
+        )
+        assert pin_switch.returncode and "different notifier binding" in pin_switch.stderr, pin_switch.stderr
+
+        # 3c) Token rotation returning 401 while new daemon JSON is temporarily absent must
+        # defer with TransientAdapterError (retry_count=0), then deliver when JSON arrives.
+        secret_v3 = "secret-v3-rotated"
+        srv2.csrf_token = secret_v3
+        before_401_reqs = len(srv2.requests)
+        m3 = json.loads(run_cli("send", "--from", "sender", "--to", "receiver", "--text", "hello v3").stdout)["message_id"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(bus_home / "bus.db")) as conn:
+                row3 = conn.execute("SELECT status, retry_count, last_error FROM messages WHERE message_id=?", (m3,)).fetchone()
+            failed_401s = sum(1 for r in srv2.requests[before_401_reqs:] if r.get("csrf_ok") is False)
+            if row3 and row3[2] and failed_401s >= 6:
+                break
+            time.sleep(0.03)
+        else:
+            raise AssertionError((row3, notifier_log.read_text()))
+        assert row3[:2] == ("queued", 0) and "waiting for rediscovery" in (row3[2] or "").lower(), row3
+
+        _write_daemon_json(
+            daemon_dir / "hub_srv2_v3.json",
+            port=srv2.httpd.server_address[1],
+            token=secret_v3,
+            pid=os.getpid(),
+            mtime=time.time(),
+        )
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(bus_home / "bus.db")) as conn:
+                status3 = conn.execute("SELECT status FROM messages WHERE message_id=?", (m3,)).fetchone()[0]
+            if status3 == "acked":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(notifier_log.read_text())
+        calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+        assert len(calls) == 3 and calls[2]["csrf_sha256"] == hashlib.sha256(secret_v3.encode()).hexdigest(), calls
+
+        # 4) liveness from external shell (env lacks LS_ADDRESS & CSRF_TOKEN) recovers via daemon_dir.
+        live = json.loads(
+            run_cli(
+                "liveness", "--agent-id", "receiver",
+                extra_env={"ANTIGRAVITY_LS_ADDRESS": None, "ANTIGRAVITY_CSRF_TOKEN": None},
+            ).stdout
+        )
+        assert live["model_liveness"] == "idle" and live["run_state"] == "RUN_STATE_IDLE", live
+        assert all(sec not in json.dumps(live) for sec in (secret_v1, secret_v2, secret_v3, secret_other))
+
+        # 5) Startup discovery with --antigravity-rediscover and empty LS_ADDRESS/CSRF_TOKEN.
+        auto_up = json.loads(
+            run_cli(
+                "up", "--agent-id", "receiver-auto", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                "--cli", str(fake_cli), "--antigravity-rediscover", "--verify-session", "--poll", "0.05",
+                extra_env={"ANTIGRAVITY_LS_ADDRESS": None, "ANTIGRAVITY_CSRF_TOKEN": None},
+            ).stdout
+        )
+        assert auto_up["ok"] and auto_up["session_probe"]["rediscovered"] is True, auto_up
+        assert auto_up["notifier"]["antigravity_ls_address"] == f"127.0.0.1:{srv2.httpd.server_address[1]}"
+        assert all(sec not in json.dumps(auto_up) for sec in (secret_v1, secret_v2, secret_v3, secret_other))
+        run_cli("down", "--agent-id", "receiver-auto", "--force")
+
+        # 6) Pinned address + explicit --antigravity-rediscover preserves configured binding
+        # separately from the discovered active address across up comparisons.
+        srv2_addr = f"127.0.0.1:{srv2.httpd.server_address[1]}"
+        pinned_up = json.loads(
+            run_cli(
+                "up", "--agent-id", "receiver-pinned", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                "--cli", str(fake_cli), "--antigravity-ls-address", "127.0.0.1:1", "--antigravity-rediscover",
+                "--verify-session", "--poll", "0.05",
+                extra_env={"ANTIGRAVITY_LS_ADDRESS": None, "ANTIGRAVITY_CSRF_TOKEN": None},
+            ).stdout
+        )
+        assert pinned_up["ok"] and pinned_up["session_probe"]["rediscovered"] is True, pinned_up
+        assert pinned_up["notifier"]["antigravity_configured_ls_address"] == "127.0.0.1:1", pinned_up
+        assert pinned_up["notifier"]["antigravity_ls_address"] == srv2_addr, pinned_up
+        assert pinned_up["notifier"]["antigravity_pinned"] is True, pinned_up
+        assert pinned_up["notifier"]["antigravity_rediscover"] is True, pinned_up
+
+        for retry_csrf in (None, "stale-tok"):
+            same_pinned = json.loads(
+                run_cli(
+                    "up", "--agent-id", "receiver-pinned", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                    "--cli", str(fake_cli), "--antigravity-ls-address", "http://127.0.0.1:1/",
+                    "--antigravity-rediscover", "--poll", "0.05",
+                    extra_env={"ANTIGRAVITY_LS_ADDRESS": None, "ANTIGRAVITY_CSRF_TOKEN": retry_csrf},
+                ).stdout
+            )
+            assert same_pinned["already_running"] is True, same_pinned
+
+        for diff_addr, diff_csrf in (
+            ("127.0.0.1:2", None),
+            ("127.0.0.1:2", "stale-tok"),
+            (srv2_addr, secret_v3),
+        ):
+            diff_pinned = run_cli(
+                "up", "--agent-id", "receiver-pinned", "--adapter", "antigravity", "--session-id", CONVERSATION,
+                "--cli", str(fake_cli), "--antigravity-ls-address", diff_addr, "--antigravity-rediscover",
+                "--poll", "0.05", check=False,
+                extra_env={"ANTIGRAVITY_LS_ADDRESS": None, "ANTIGRAVITY_CSRF_TOKEN": diff_csrf},
+            )
+            assert diff_pinned.returncode and "different notifier binding" in diff_pinned.stderr, diff_pinned.stderr
+        run_cli("down", "--agent-id", "receiver-pinned", "--force")
+
+        log_text = notifier_log.read_text()
+        assert "switched language server" in log_text, log_text
+        assert all(sec not in log_text for sec in (secret_v1, secret_v2, secret_v3, secret_other))
+    finally:
+        for ag in ("receiver", "receiver-auto", "receiver-pinned"):
+            run_cli("down", "--agent-id", ag, "--force", check=False)
+        if not srv1_closed:
+            srv1.__exit__(None, None, None)
+        srv2.__exit__(None, None, None)
+        srv_other.__exit__(None, None, None)
+
+
 if __name__ == "__main__":
     with FakeConversationServer() as srv:
         probe_adapter_unit(srv)
         with tempfile.TemporaryDirectory(prefix="bus-antigravity-") as tmp:
             run(Path(tmp), srv)
+    probe_rediscover_unit()
+    with tempfile.TemporaryDirectory(prefix="bus-antigravity-rediscover-") as tmp:
+        probe_rediscover_e2e(Path(tmp))
     print("ANTIGRAVITY_WAKE_OK")

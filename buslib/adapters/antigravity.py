@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -26,6 +27,10 @@ _STRIP_ENV_VARS = (
     "ANTIGRAVITY_TRAJECTORY_ID",
     "ANTIGRAVITY_SOURCE_METADATA",
 )
+_DAEMON_DISCOVERY_CAP = 16
+_DAEMON_JSON_MAX_BYTES = 65536
+_TRUTHY_VALUES = {"1", "true", "yes", "on"}
+_FALSY_VALUES = {"0", "false", "no", "off"}
 
 
 def antigravity_conversation_id(value: str) -> str:
@@ -130,7 +135,7 @@ def _json_error(text: str) -> str | None:
         return None
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if isinstance(data, dict):
         err = data.get("error")
@@ -184,7 +189,7 @@ def get_conversation(
                     code = parsed["code"]
                 if isinstance(parsed.get("message"), str) and parsed["message"].strip():
                     message = parsed["message"].strip()
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             if err_body.strip():
                 message = err_body.strip()[:300]
         if not code:
@@ -213,7 +218,7 @@ def get_conversation(
 
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return {
             "ok": False,
             "code": "invalid_json",
@@ -235,6 +240,7 @@ def get_conversation(
     return {
         "ok": True,
         "conversation_id": data.get("id") or conversation_id,
+        "confirmed_conversation_id": data["id"].strip() if isinstance(data.get("id"), str) and data["id"].strip() else None,
         "run_state": state.get("runState"),
         "update_time": state.get("updateTime"),
         "archived": bool(annotations.get("archived")),
@@ -244,6 +250,216 @@ def get_conversation(
     }
 
 
+def resolve_daemon_dir(daemon_dir: str | Path | None = None) -> Path | None:
+    """Resolve Antigravity's local daemon discovery directory, or None if disabled."""
+    if daemon_dir is not None:
+        raw = str(daemon_dir).strip()
+        return Path(raw).expanduser() if raw else None
+    if "AGENT_BUS_ANTIGRAVITY_DAEMON_DIR" in os.environ:
+        raw = os.environ["AGENT_BUS_ANTIGRAVITY_DAEMON_DIR"].strip()
+        return Path(raw).expanduser() if raw else None
+    app_data = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+    if app_data:
+        return Path(app_data).expanduser() / "daemon"
+    return Path.home() / ".gemini" / "antigravity" / "daemon"
+
+
+def env_antigravity_rediscover() -> bool | None:
+    """Parse AGENT_BUS_ANTIGRAVITY_REDISCOVER if set."""
+    raw = os.environ.get("AGENT_BUS_ANTIGRAVITY_REDISCOVER")
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in _TRUTHY_VALUES:
+        return True
+    if val in _FALSY_VALUES:
+        return False
+    raise SystemExit("error: AGENT_BUS_ANTIGRAVITY_REDISCOVER must be 1/0, true/false, yes/no, or on/off")
+
+
+def resolve_antigravity_rediscover(explicit: bool | None = None, *, pinned_ls_address: bool = False) -> bool:
+    """Determine whether unreachable/401 recovery from daemon/*.json is active."""
+    if explicit is not None:
+        return bool(explicit)
+    env_val = env_antigravity_rediscover()
+    if env_val is not None:
+        return env_val
+    return not pinned_ls_address
+
+
+def _pid_exists(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def _address_port(address: str | None) -> int | None:
+    if not address:
+        return None
+    try:
+        norm = normalize_ls_address(address)
+    except SystemExit:
+        return None
+    if not norm or ":" not in norm:
+        return None
+    return int(norm.rsplit(":", 1)[1])
+
+
+def _iter_daemon_candidates(daemon_dir: Path) -> list[tuple[str, int, str]]:
+    """Return validated (ls_address, http_port, csrf_token) daemon candidates newest-first."""
+    if not daemon_dir.is_dir():
+        return []
+    try:
+        entries = list(daemon_dir.iterdir())
+    except OSError:
+        return []
+
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    ranked: list[tuple[tuple[float, str], Path]] = []
+    for path in entries:
+        if path.suffix != ".json":
+            continue
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if uid is not None and st.st_uid != uid:
+            continue
+        if st.st_size <= 0 or st.st_size > _DAEMON_JSON_MAX_BYTES:
+            continue
+        ranked.append(((st.st_mtime, path.name), path))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+
+    candidates: list[tuple[str, int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for _, path in ranked:
+        if len(candidates) >= _DAEMON_DISCOVERY_CAP:
+            break
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        port = data.get("httpPort")
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            continue
+        raw_token = data.get("csrfToken")
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            continue
+        token = raw_token.strip()
+        pid = data.get("pid")
+        if pid is not None:
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not _pid_exists(pid):
+                continue
+        key = (port, token)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((f"127.0.0.1:{port}", port, token))
+    return candidates
+
+
+def _agentapi_owns_conversation(stdout: str, session_id: str) -> bool:
+    raw = (stdout or "").strip()
+    if not raw or _json_error(raw):
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    resp = data.get("response") if isinstance(data.get("response"), dict) else data
+    conv_meta = resp.get("conversationMetadata")
+    if not isinstance(conv_meta, dict):
+        return False
+    meta = conv_meta.get("metadata") if isinstance(conv_meta.get("metadata"), dict) else {}
+    explicit_id = (
+        conv_meta.get("conversationId")
+        or conv_meta.get("id")
+        or meta.get("conversationId")
+        or meta.get("id")
+    )
+    if isinstance(explicit_id, str) and explicit_id.strip():
+        return explicit_id.strip() == session_id
+    root_id = meta.get("rootConversationId")
+    return isinstance(root_id, str) and root_id.strip() == session_id
+
+
+def discover_antigravity_daemon(
+    session_id: str,
+    *,
+    daemon_dir: str | Path | None = None,
+    exclude_address: str | None = None,
+    exclude_csrf_token: str | None = None,
+    cli_path: str | None = None,
+    cli_prefix: list[str] | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Find a running local Antigravity language server that owns session_id."""
+    resolved_dir = resolve_daemon_dir(daemon_dir)
+    if resolved_dir is None:
+        return None
+    excluded_port = _address_port(exclude_address)
+    excluded_tok = resolve_csrf_token(exclude_csrf_token) if exclude_csrf_token is not None else ""
+    prefix = cli_prefix
+
+    for candidate_addr, port, token in _iter_daemon_candidates(resolved_dir):
+        if excluded_port == port and excluded_tok == token:
+            continue
+        probe = get_conversation(session_id, ls_address=candidate_addr, csrf_token=token, timeout=timeout)
+        if probe.get("ok") and probe.get("confirmed_conversation_id") == session_id:
+            return {
+                "ls_address": candidate_addr,
+                "csrf_token": token,
+                "probe": {**probe, "rediscovered": True},
+            }
+        if probe.get("code") == "unimplemented":
+            if prefix is None:
+                prefix = resolve_antigravity_cli(cli_path)
+            if prefix is None:
+                continue
+            try:
+                res = subprocess.run(
+                    [*prefix, "get-conversation-metadata", session_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=_agentapi_env(candidate_addr, token),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode == 0 and _agentapi_owns_conversation(res.stdout, session_id):
+                return {
+                    "ls_address": candidate_addr,
+                    "csrf_token": token,
+                    "probe": {
+                        "ok": True,
+                        "conversation_id": session_id,
+                        "confirmed_conversation_id": session_id,
+                        "run_state": None,
+                        "update_time": None,
+                        "archived": False,
+                        "ls_address": candidate_addr,
+                        "source": "agentapi",
+                        "rediscovered": True,
+                    },
+                }
+    return None
+
+
 def probe_antigravity_session(
     session_id: str,
     *,
@@ -251,6 +467,8 @@ def probe_antigravity_session(
     csrf_token: str | None = None,
     cli_path: str | None = None,
     timeout: float = 10.0,
+    allow_rediscover: bool = False,
+    daemon_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Best-effort Antigravity conversation probe (never exposes CSRF token)."""
     if not session_id:
@@ -259,15 +477,39 @@ def probe_antigravity_session(
         addr = normalize_ls_address(ls_address)
     except SystemExit as exc:
         return {"ok": False, "code": "invalid_address", "probe_error": str(exc)}
-    if not addr:
-        return {"ok": False, "code": "missing_address", "probe_error": "ANTIGRAVITY_LS_ADDRESS is not set"}
     token = resolve_csrf_token(csrf_token)
-    if not token:
+    if not addr or not token:
+        if allow_rediscover:
+            found = discover_antigravity_daemon(
+                session_id,
+                daemon_dir=daemon_dir,
+                cli_path=cli_path,
+                timeout=min(timeout, 5.0),
+            )
+            if found is not None:
+                return found["probe"]
+        if not addr:
+            return {"ok": False, "code": "missing_address", "probe_error": "ANTIGRAVITY_LS_ADDRESS is not set"}
         return {"ok": False, "code": "missing_token", "probe_error": "ANTIGRAVITY_CSRF_TOKEN is not set"}
 
     probe = get_conversation(session_id, ls_address=addr, csrf_token=token, timeout=timeout)
-    if probe.get("ok") or probe.get("code") in {"not_found", "unauthenticated", "redirect"}:
+    if probe.get("ok") or probe.get("code") in {"not_found", "redirect"}:
         return probe
+    code = probe.get("code")
+    if code in {"unauthenticated", "unreachable"}:
+        if allow_rediscover:
+            found = discover_antigravity_daemon(
+                session_id,
+                daemon_dir=daemon_dir,
+                exclude_address=addr,
+                exclude_csrf_token=token,
+                cli_path=cli_path,
+                timeout=min(timeout, 5.0),
+            )
+            if found is not None:
+                return found["probe"]
+        if code == "unauthenticated":
+            return probe
 
     # Fall back to `agentapi get-conversation-metadata` if ConversationService
     # is unimplemented or unavailable on this server build.
@@ -312,18 +554,18 @@ class AntigravityAdapter:
         cli_path: str | None,
         cwd: str,
         ls_address: str | None = None,
+        *,
+        allow_rediscover: bool | None = None,
+        daemon_dir: str | Path | None = None,
     ):
         self.session_id = antigravity_conversation_id(session_id)
         self.cwd = cwd
-        self.ls_address = normalize_ls_address(ls_address)
-        if not self.ls_address:
-            raise SystemExit(
-                "error: ANTIGRAVITY_LS_ADDRESS is required for the antigravity adapter "
-                "(start from Antigravity or pass --antigravity-ls-address)"
-            )
-        self.csrf_token = resolve_csrf_token()
-        if not self.csrf_token:
-            raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
+        pinned = ls_address is not None or bool((os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or "").strip())
+        explicit_rediscover = allow_rediscover is True or (
+            allow_rediscover is None and env_antigravity_rediscover() is True
+        )
+        self.allow_rediscover = resolve_antigravity_rediscover(allow_rediscover, pinned_ls_address=pinned)
+        self.daemon_dir = daemon_dir
 
         cli_prefix = resolve_antigravity_cli(cli_path)
         if cli_prefix is None:
@@ -331,6 +573,29 @@ class AntigravityAdapter:
                 "error: Antigravity agentapi CLI not found; install Antigravity or pass --cli /path/to/agentapi"
             )
         self.cli_prefix = cli_prefix
+
+        self.ls_address = normalize_ls_address(ls_address)
+        self.csrf_token = resolve_csrf_token()
+        if (not self.ls_address or not self.csrf_token) and explicit_rediscover:
+            found = discover_antigravity_daemon(
+                self.session_id,
+                daemon_dir=self.daemon_dir,
+                cli_prefix=self.cli_prefix,
+            )
+            if found is not None:
+                # Replace address and CSRF token together so a stale value is never
+                # paired with a newly discovered credential.
+                self.ls_address = found["ls_address"]
+                self.csrf_token = found["csrf_token"]
+
+        if not self.ls_address:
+            raise SystemExit(
+                "error: ANTIGRAVITY_LS_ADDRESS is required for the antigravity adapter "
+                "(start from Antigravity or pass --antigravity-ls-address)"
+            )
+        if not self.csrf_token:
+            raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
+
         try:
             help_result = self._run(["--help"])
         except (OSError, subprocess.SubprocessError) as exc:
@@ -364,6 +629,28 @@ class AntigravityAdapter:
             env=_agentapi_env(self.ls_address, self.csrf_token),
         )
 
+    def _try_rediscover(self) -> dict[str, Any] | None:
+        if not self.allow_rediscover:
+            return None
+        found = discover_antigravity_daemon(
+            self.session_id,
+            daemon_dir=self.daemon_dir,
+            exclude_address=self.ls_address,
+            exclude_csrf_token=self.csrf_token,
+            cli_prefix=self.cli_prefix,
+            timeout=5.0,
+        )
+        if found is None:
+            return None
+        old_addr = self.ls_address
+        self.ls_address = found["ls_address"]
+        self.csrf_token = found["csrf_token"]
+        print(
+            f"[antigravity {self.session_id}] switched language server from {old_addr} to {self.ls_address}",
+            flush=True,
+        )
+        return found["probe"]
+
     def _check_target(self) -> None:
         # `agentapi send-message` exits 0 even for deleted/unknown conversation
         # IDs. Verify target existence and runState before pushing so messages
@@ -381,6 +668,22 @@ class AntigravityAdapter:
                 )
             return
         code = probe.get("code")
+        if code in {"unreachable", "unauthenticated"} and self.allow_rediscover:
+            recovered = self._try_rediscover()
+            if recovered is not None:
+                if recovered.get("run_state") == "RUN_STATE_CANCELLING":
+                    raise TransientAdapterError(
+                        f"Antigravity conversation {self.session_id} busy (RUN_STATE_CANCELLING)"
+                    )
+                return
+            if code == "unreachable":
+                raise TransientAdapterError(
+                    f"Antigravity language server unreachable: {probe.get('probe_error') or 'unavailable'}"
+                )
+            raise TransientAdapterError(
+                f"Antigravity authentication failed (waiting for rediscovery): "
+                f"{probe.get('probe_error') or 'unauthenticated'}"
+            )
         if code == "not_found":
             raise AdapterError(f"Antigravity conversation {self.session_id} not found")
         if code == "unauthenticated":
@@ -483,9 +786,13 @@ class AntigravityAdapter:
 __all__ = [
     "AntigravityAdapter",
     "antigravity_conversation_id",
+    "discover_antigravity_daemon",
+    "env_antigravity_rediscover",
     "get_conversation",
     "normalize_ls_address",
     "probe_antigravity_session",
     "resolve_antigravity_cli",
+    "resolve_antigravity_rediscover",
     "resolve_csrf_token",
+    "resolve_daemon_dir",
 ]

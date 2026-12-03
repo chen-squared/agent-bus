@@ -264,20 +264,26 @@ def cmd_liveness(args: argparse.Namespace) -> int:
         if idle_at is not None:
             out["idle_for_ms"] = max(0, int(time.time() * 1000) - int(idle_at))
     elif row["agent_type"] == "antigravity":
-        from .adapters.antigravity import probe_antigravity_session
+        from .adapters.antigravity import probe_antigravity_session, resolve_antigravity_rediscover
         from .config import run_dir
 
+        pinned_ls = bool((os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or "").strip())
         ls_address = os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        if not ls_address:
-            try:
-                pid_info = json.loads((run_dir() / f"notifier-{args.agent_id}.json").read_text())
-                if isinstance(pid_info, dict) and isinstance(pid_info.get("antigravity_ls_address"), str):
-                    ls_address = pid_info["antigravity_ls_address"]
-            except (OSError, json.JSONDecodeError):
-                pass
+        pid_rediscover: bool | None = None
+        try:
+            pid_info = json.loads((run_dir() / f"notifier-{args.agent_id}.json").read_text())
+        except (OSError, ValueError, RecursionError):
+            pid_info = None
+        if isinstance(pid_info, dict):
+            if not ls_address and isinstance(pid_info.get("antigravity_ls_address"), str):
+                ls_address = pid_info["antigravity_ls_address"]
+            if isinstance(pid_info.get("antigravity_rediscover"), bool):
+                pid_rediscover = pid_info["antigravity_rediscover"]
+        allow_rediscover = resolve_antigravity_rediscover(pid_rediscover, pinned_ls_address=pinned_ls)
         probe = probe_antigravity_session(
             row["endpoint"] or row["current_session_id"] or "",
             ls_address=ls_address,
+            allow_rediscover=allow_rediscover,
         )
         run_state = probe.get("run_state")
         state_map = {
