@@ -231,7 +231,9 @@ agent-bus dlq discard --message-id <id>
 ## Reliability model
 
 - Messages are durable in SQLite.
-- Delivery is at-least-once.
+- Delivery attempts can repeat, so handlers must be idempotent. End-to-end
+  delivery is not guaranteed: expiry, exhausted retries, and interrupted
+  attempts with unknown outcomes can require dead-letter reconciliation.
 - `deliveries` records adapter-level idempotency.
 - `status`: queued -> delivered -> acked (received).
 - `message_type`: text, ask, answer, system.

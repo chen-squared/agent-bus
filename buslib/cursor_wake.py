@@ -7,14 +7,17 @@ The notifier appends one pointer line to inbox.txt.
   conversation with background output monitoring (``notify_on_output`` on
   ``^AGENT_LOOP_WAKE_agentbus``), and do NOT redirect stdout or detach with
   ``&``/``nohup``. A turn still receiving hook events keeps it quiet. If those
-  events stop, ``watch`` retries after ``HOLD_S`` until ``consume``. A fallback
-  wake during a long tool call does not prevent the next hook from inserting
-  that pointer.
+  events stop, ``watch`` retries after ``HOLD_S`` until ``consume``. Watcher
+  and hook attempts are independent: neither proves the pointer was received.
+  Retry notices are spaced for Cursor's output debounce. Set
+  ``AGENT_BUS_CURSOR_DEBOUNCE_S`` to the configured debounce in seconds if it
+  exceeds five.
 - ``hook`` runs for every Cursor session, and only the conversation that
   started ``watch`` for that exact ``--agent-id`` and effective state directory
   binds and gets mail. ``postToolUse`` inserts new pointers into
-  the turn already in progress and refreshes that heartbeat. ``stop`` and
-  ``sessionEnd`` mark the conversation idle so ``watch`` can print.
+  the turn already in progress, retries unconsumed pointers, and refreshes the
+  heartbeat. ``stop`` and ``sessionEnd`` permit watcher output, but the last
+  observed phase does not prove that the conversation is actually idle.
 
 Claude Code uses ``bus_wake.sh`` (a stop hook that exits 2). That protocol is
 not this one. The pointer file is the shared piece.
@@ -25,6 +28,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -41,6 +45,8 @@ HOLD_S = 60.0
 MAX_RETRY_S = 900.0
 MAX_RETRY_EXP = 4
 NOTICE_LIMIT = 25
+MIN_DEBOUNCE_S = 5.0
+DEBOUNCE_MARGIN_S = 0.1
 
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _PYTHON_EXE_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?")
@@ -48,6 +54,55 @@ _REDIR_OPS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "<>", "&>", "&>>", ">|"}
 _CONTROL_OPS = {";", "&&", "||", "|", "&", "\n", "(", ")", ";;"}
 _CURSOR_SUBCOMMANDS = {"watch", "hook", "consume", "pending", "notify-cmd"}
 _SHELL_NAMES = {"sh", "bash", "zsh", "dash"}
+
+
+def _timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) and result >= 0 else None
+
+
+def _attempt_times(value: object) -> dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, raw in value.items():
+        timestamp = _timestamp(raw)
+        if isinstance(key, str) and MESSAGE_ID_RE.fullmatch(key) and timestamp is not None:
+            out[key] = timestamp
+    return out
+
+
+def _retry_counts(value: object) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: min(count, MAX_RETRY_EXP) for key, count in value.items()
+        if isinstance(key, str) and MESSAGE_ID_RE.fullmatch(key)
+        and isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    }
+
+
+def _notice_spacing() -> float:
+    try:
+        configured = float(os.environ.get("AGENT_BUS_CURSOR_DEBOUNCE_S", MIN_DEBOUNCE_S))
+    except ValueError:
+        configured = MIN_DEBOUNCE_S
+    if not math.isfinite(configured):
+        configured = MIN_DEBOUNCE_S
+    return max(MIN_DEBOUNCE_S, configured) + DEBOUNCE_MARGIN_S
+
+
+def _write_private_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
 
 
 def default_state_dir(agent_id: str, override: str | None = None) -> Path:
@@ -64,8 +119,14 @@ class Store:
         self.state_dir = state_dir
         self.inbox = state_dir / "inbox.txt"
         self.state_path = state_dir / "wake-state.json"
-        # Older watchers rewrite wake-state.json without preserving new keys.
+        # 25134de mixed watcher notices with actual hooks in this legacy file.
         self.hook_state_path = state_dir / "hook-state.json"
+        # Older watchers rewrite both of the above files. Keep independent hook
+        # attempts here and deliberately do not migrate the ambiguous marks.
+        self.hook_attempts_path = state_dir / "hook-attempts-v2.json"
+        # A legacy watcher must not continually postpone this watcher's retries
+        # by rewriting wake_at or dropping newer keys in wake-state.json.
+        self.watch_attempts_path = state_dir / "watch-attempts-v2.json"
         self.lock_path = state_dir / "wake.lock"
         self.bus_cli = shlex.join([sys.executable, "-m", "buslib.cli"])
         self.wake_cli = shlex.join([sys.executable, "-m", "buslib.cursor_wake"])
@@ -80,69 +141,75 @@ class Store:
     def read_state(self) -> dict:
         try:
             data = json.loads(self.state_path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             data = {}
         if not isinstance(data, dict):
             data = {}
+        phase = data.get("phase")
         out = {
             "seeded": bool(data.get("seeded")),
             "conversation_id": data.get("conversation_id") if isinstance(data.get("conversation_id"), str) else "",
-            "phase": data.get("phase") if data.get("phase") in {"running", "stopped"} else "stopped",
-            "phase_at": float(data["phase_at"]) if isinstance(data.get("phase_at"), (int, float)) else 0.0,
+            "phase": phase if phase in ("running", "stopped") else "stopped",
+            "phase_at": _timestamp(data.get("phase_at")) or 0.0,
         }
         consumed = data.get("consumed")
         out["consumed"] = [v for v in consumed if isinstance(v, str)] if isinstance(consumed, list) else []
-        wake_at = {}
-        raw_wake = data.get("wake_at")
-        if isinstance(raw_wake, dict):
-            for key, value in raw_wake.items():
-                if isinstance(key, str) and isinstance(value, (int, float)):
-                    wake_at[key] = float(value)
+        wake_at = _attempt_times(data.get("wake_at"))
         legacy_notice = data.get("noticed_generation")
         if isinstance(legacy_notice, str):
             for message_id in legacy_notice.rpartition("|")[2].split(","):
                 if MESSAGE_ID_RE.fullmatch(message_id):
                     wake_at[message_id] = max(wake_at.get(message_id, 0), out["phase_at"])
         out["wake_at"] = wake_at
-        retries = data.get("wake_retries")
-        out["wake_retries"] = {
-            key: min(value, MAX_RETRY_EXP) for key, value in retries.items()
-            if isinstance(key, str) and MESSAGE_ID_RE.fullmatch(key)
-            and isinstance(value, int) and not isinstance(value, bool) and value >= 0
-        } if isinstance(retries, dict) else {}
+        out["wake_retries"] = _retry_counts(data.get("wake_retries"))
+        out["wake_last_at"] = _timestamp(data.get("wake_last_at"))
+        if out["wake_last_at"] is None and wake_at:
+            out["wake_last_at"] = max(wake_at.values())
         return out
 
     def write_state(self, data: dict) -> None:
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.state_path)
-        os.chmod(self.state_path, 0o600)
+        _write_private_json(self.state_path, data)
 
-    def read_hook_state(self) -> dict[str, float]:
+    def read_watch_state(self) -> dict | None:
         try:
-            data = json.loads(self.hook_state_path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return {}
-        if not isinstance(data, dict):
-            return {}
+            data = json.loads(self.watch_attempts_path.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or data.get("version") != 2:
+            return None
+        wake_at = _attempt_times(data.get("wake_at"))
+        last = _timestamp(data.get("wake_last_at"))
         return {
-            key: float(value) for key, value in data.items()
-            if isinstance(key, str) and MESSAGE_ID_RE.fullmatch(key)
-            and isinstance(value, (int, float))
+            "version": 2, "wake_at": wake_at,
+            "wake_retries": _retry_counts(data.get("wake_retries")),
+            "wake_last_at": last if last is not None else max(wake_at.values(), default=None),
         }
 
-    def write_hook_state(self, data: dict[str, float]) -> None:
-        tmp = self.hook_state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.hook_state_path)
-        os.chmod(self.hook_state_path, 0o600)
+    def write_watch_state(self, data: dict) -> None:
+        _write_private_json(self.watch_attempts_path, data)
+
+    def read_hook_state(self) -> dict:
+        empty = {"version": 2, "conversation_id": "", "hook_at": {}, "hook_retries": {}}
+        try:
+            data = json.loads(self.hook_attempts_path.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return empty
+        if not isinstance(data, dict) or data.get("version") != 2 or not isinstance(data.get("conversation_id"), str):
+            return empty
+        return {
+            "version": 2,
+            "conversation_id": data["conversation_id"],
+            "hook_at": _attempt_times(data.get("hook_at")),
+            "hook_retries": _retry_counts(data.get("hook_retries")),
+        }
+
+    def write_hook_state(self, data: dict) -> None:
+        _write_private_json(self.hook_attempts_path, data)
 
     def pointers(self) -> list[dict[str, str]]:
         try:
             text = self.inbox.read_text()
-        except OSError:
+        except (OSError, UnicodeError):
             return []
         rows = {}
         for line in text.splitlines():
@@ -214,51 +281,98 @@ def _emit(store: Store, rows: list[dict[str, str]]) -> None:
     sys.stdout.flush()
 
 
+def _due_rows(
+    pending: list[dict[str, str]], attempts: dict[str, float],
+    retries: dict[str, int], now: float,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    fresh = []
+    due = []
+    for index, row in enumerate(pending):
+        message_id = row["id"]
+        if message_id not in attempts:
+            fresh.append(row)
+            continue
+        last = attempts[message_id]
+        # A backwards wall-clock adjustment must not suspend an attempt until
+        # the clock catches up. The next claim records the corrected time.
+        deadline = now if last > now else last + min(
+            HOLD_S * 2 ** retries.get(message_id, 0), MAX_RETRY_S
+        )
+        if deadline <= now:
+            due.append((deadline, index, row))
+    due.sort(key=lambda item: (item[0], item[1]))
+    return fresh, [item[2] for item in due]
+
+
+def _select_rows(fresh: list[dict[str, str]], due: list[dict[str, str]]) -> list[dict[str, str]]:
+    if not fresh:
+        return due[:NOTICE_LIMIT]
+    if not due:
+        return fresh[:NOTICE_LIMIT]
+    # Give new IDs priority without letting a sustained stream starve retries.
+    retry_slots = min(len(due), max(1, NOTICE_LIMIT // 4))
+    fresh_count = min(len(fresh), NOTICE_LIMIT - retry_slots)
+    return fresh[:fresh_count] + due[:NOTICE_LIMIT - fresh_count]
+
+
+def _record_attempts(
+    rows: list[dict[str, str]], attempts: dict[str, float],
+    retries: dict[str, int], now: float,
+) -> None:
+    for row in rows:
+        message_id = row["id"]
+        retries[message_id] = (
+            min(retries.get(message_id, 0) + 1, MAX_RETRY_EXP)
+            if message_id in attempts else 0
+        )
+        attempts[message_id] = now
+
+
 def drain_once(store: Store, now: float | None = None) -> list[dict[str, str]]:
     """Print one wake line for the unconsumed pointers that are due.
 
     A turn with a recent hook event is left to ``postToolUse``. After
-    ``HOLD_S`` without one, or once the turn is idle, print. Retry unconsumed
-    pointers with a bounded per-ID backoff. Idle notices suppress a later hook
-    insert; a fallback during a running turn does not.
+    ``HOLD_S`` without one, or after a stop event, attempt a wake. The last
+    phase is only a scheduling hint: a wake never suppresses a hook attempt.
+
+    Record a recoverable, per-ID attempt under the lock before writing stdout.
+    A crash, blocked pipe, or lost/debounced output leaves each ID pending and
+    eligible again after bounded backoff. Retry batches are spaced past the
+    configured Cursor debounce, including under sustained fresh arrivals.
     """
     with store.lock():
         now = time.time() if now is None else float(now)
         data = store.read_state()
-        if data["phase"] == "running" and now - data["phase_at"] < HOLD_S:
+        phase_age = now - data["phase_at"]
+        if data["phase"] == "running" and 0 <= phase_age < HOLD_S:
             return []
-        wake_at = data["wake_at"]
-        retries = data["wake_retries"]
-        due = [
-            row for row in store.pending(data)
-            if row["id"] not in wake_at
-            or now - wake_at[row["id"]] >= min(
-                HOLD_S * 2 ** retries.get(row["id"], 0), MAX_RETRY_S
-            )
-        ]
-        fresh = [row for row in due if row["id"] not in wake_at]
-        retry = [row for row in due if row["id"] in wake_at]
-        if fresh and retry:
-            # Prioritize first delivery but reserve a slot for old pointers so
-            # a sustained stream of new messages cannot starve retries.
-            fresh_count = min(len(fresh), NOTICE_LIMIT - 1)
-            rows = fresh[:fresh_count] + retry[:NOTICE_LIMIT - fresh_count]
-        else:
-            rows = (fresh or retry)[:NOTICE_LIMIT]
-        if rows:
-            _emit(store, rows)
-            for row in rows:
-                message_id = row["id"]
-                retries[message_id] = min(
-                    retries.get(message_id, 0) + (message_id in wake_at), MAX_RETRY_EXP
-                )
-                wake_at[message_id] = now
-            store.write_state(data)
-            if data["phase"] == "stopped":
-                hook_at = store.read_hook_state()
-                hook_at.update({row["id"]: now for row in rows})
-                store.write_hook_state(hook_at)
-        return rows
+        watch_state = store.read_watch_state()
+        migrating = watch_state is None
+        if migrating:
+            # Legacy wake marks are attempts, not confirmations. Import them
+            # once, then ignore future rewrites by an older running watcher.
+            watch_state = {
+                "version": 2, "wake_at": data["wake_at"],
+                "wake_retries": data["wake_retries"], "wake_last_at": data["wake_last_at"],
+            }
+        wake_at = watch_state["wake_at"]
+        retries = watch_state["wake_retries"]
+        fresh, due = _due_rows(store.pending(data), wake_at, retries, now)
+        if not fresh and not due:
+            if migrating:
+                store.write_watch_state(watch_state)
+            return []
+        last = watch_state["wake_last_at"]
+        if due and last is not None and 0 <= now - last < _notice_spacing():
+            if migrating:
+                store.write_watch_state(watch_state)
+            return []
+        rows = _select_rows(fresh, due)
+        _record_attempts(rows, wake_at, retries, now)
+        watch_state["wake_last_at"] = now
+        store.write_watch_state(watch_state)
+    _emit(store, rows)
+    return rows
 
 
 def watch(store: Store) -> None:
@@ -663,7 +777,7 @@ def hook(store: Store, event: dict | None = None) -> dict:
         data = store.read_state()
         command = _tool_command(event)
         changed = False
-        hook_at = None
+        hook_state = None
         hook_changed = False
         if name == "postToolUse" and conversation_id and _is_watch_command(store, command):
             if data.get("conversation_id") != conversation_id:
@@ -672,31 +786,27 @@ def hook(store: Store, event: dict | None = None) -> dict:
                 store.log(f"bind conversation={conversation_id}")
         bound = bool(conversation_id) and data.get("conversation_id") == conversation_id
         if bound and name == "postToolUse":
-            was_stopped = data["phase"] == "stopped"
             data["phase"] = "running"
             data["phase_at"] = time.time()
             changed = True
-            wake_at = data["wake_at"]
-            hook_at = store.read_hook_state()
-            pending = store.pending(data)
-            if was_stopped:
-                # An older idle watcher records only wake_at. Carry forward
-                # every such pending ID before switching to running, including
-                # IDs beyond NOTICE_LIMIT, so later hooks do not repeat them.
-                for row in pending:
-                    message_id = row["id"]
-                    if message_id in wake_at and message_id not in hook_at:
-                        hook_at[message_id] = wake_at[message_id]
-                        hook_changed = True
-            unseen = [row for row in pending if row["id"] not in hook_at][:NOTICE_LIMIT]
-            if unseen:
-                wake_at.update({row["id"]: data["phase_at"] for row in unseen})
-                hook_at.update({row["id"]: data["phase_at"] for row in unseen})
-                for row in unseen:
-                    data["wake_retries"].pop(row["id"], None)
+            hook_state = store.read_hook_state()
+            if hook_state["conversation_id"] != conversation_id:
+                # The previous conversation may never have received its
+                # attempts. A rebind starts fresh for every pending pointer.
+                hook_state = {
+                    "version": 2, "conversation_id": conversation_id,
+                    "hook_at": {}, "hook_retries": {},
+                }
                 hook_changed = True
-                out = {"additional_context": store.notice(unseen)}
-                store.log(f"insert {','.join(row['id'] for row in unseen)}")
+            hook_at = hook_state["hook_at"]
+            retries = hook_state["hook_retries"]
+            fresh, due = _due_rows(store.pending(data), hook_at, retries, data["phase_at"])
+            rows = _select_rows(fresh, due)
+            if rows:
+                _record_attempts(rows, hook_at, retries, data["phase_at"])
+                hook_changed = True
+                out = {"additional_context": store.notice(rows)}
+                store.log(f"insert {','.join(row['id'] for row in rows)}")
         elif bound and name in {"stop", "sessionEnd"}:
             if data.get("phase") != "stopped":
                 data["phase"] = "stopped"
@@ -707,7 +817,7 @@ def hook(store: Store, event: dict | None = None) -> dict:
         if changed:
             store.write_state(data)
         if hook_changed:
-            store.write_hook_state(hook_at)
+            store.write_hook_state(hook_state)
     return out
 
 
@@ -722,8 +832,10 @@ def hook_main(store: Store) -> None:
 def consume(store: Store, ids: list[str]) -> None:
     with store.lock():
         data = store.read_state()
-        hook_at = store.read_hook_state()
+        watch_state = store.read_watch_state()
+        hook_state = store.read_hook_state()
         done = set(data["consumed"])
+        watch_changed = False
         hook_changed = False
         for message_id in ids:
             if not MESSAGE_ID_RE.fullmatch(message_id):
@@ -733,12 +845,21 @@ def consume(store: Store, ids: list[str]) -> None:
                 done.add(message_id)
             data["wake_at"].pop(message_id, None)
             data["wake_retries"].pop(message_id, None)
-            if message_id in hook_at:
-                del hook_at[message_id]
+            if watch_state is not None and (
+                message_id in watch_state["wake_at"] or message_id in watch_state["wake_retries"]
+            ):
+                watch_state["wake_at"].pop(message_id, None)
+                watch_state["wake_retries"].pop(message_id, None)
+                watch_changed = True
+            if message_id in hook_state["hook_at"] or message_id in hook_state["hook_retries"]:
+                hook_state["hook_at"].pop(message_id, None)
+                hook_state["hook_retries"].pop(message_id, None)
                 hook_changed = True
         store.write_state(data)
+        if watch_changed:
+            store.write_watch_state(watch_state)
         if hook_changed:
-            store.write_hook_state(hook_at)
+            store.write_hook_state(hook_state)
 
 
 def _store_from_args(args: argparse.Namespace) -> Store:
@@ -785,10 +906,13 @@ def _add_common(command: argparse.ArgumentParser) -> None:
 
 
 _WATCH_DESC = (
-    "Print AGENT_LOOP_WAKE_agentbus lines to stdout while the conversation is idle. "
+    "Print AGENT_LOOP_WAKE_agentbus lines after a stop or stale hook heartbeat; "
+    "the last observed phase is not proof of idleness. "
     "Launch inside the target Cursor conversation as a backgrounded Shell call "
     "(block_until_ms=0) with notify_on_output matching '^AGENT_LOOP_WAKE_agentbus'. "
-    "Do NOT redirect stdout/stderr (> file, >/dev/null) or detach with & / nohup."
+    "Do NOT redirect stdout/stderr (> file, >/dev/null) or detach with & / nohup. "
+    "If the configured output debounce exceeds five seconds, set "
+    "AGENT_BUS_CURSOR_DEBOUNCE_S to that value."
 )
 
 
@@ -797,7 +921,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     commands = parser.add_subparsers(dest="cursor_command", required=True)
     watch_p = commands.add_parser(
         "watch",
-        help="print AGENT_LOOP_WAKE_agentbus while the conversation is idle",
+        help="print AGENT_LOOP_WAKE_agentbus after a stop or stale heartbeat",
         description=_WATCH_DESC,
     )
     _add_common(watch_p)

@@ -163,6 +163,54 @@ def cmd_dlq_discard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_answer_for_ask(
+    conn: sqlite3.Connection, ask: sqlite3.Row, *, allow_unlinked: bool = False,
+) -> sqlite3.Row | None:
+    """Find an answer from the exact recipient, back to the asker, in this thread.
+
+    Remote handoff remaps message IDs, so a remote answer's reference is in a
+    different namespace and cannot be compared to local IDs. Its original
+    correlation is authoritative. A conflicting local reference is rejected.
+    Legacy unlinked replies are only eligible when there was no other
+    outstanding ask between these parties when the answer was created.
+    """
+    ask_id = ask["message_id"]
+    ask_corr = ask["correlation_id"] or ask_id
+    remote_answer = "@" in ask["to_agent"]
+    return conn.execute(
+        """
+        SELECT answer.* FROM messages AS answer
+        WHERE answer.thread_id=? AND answer.message_type='answer'
+          AND answer.from_agent=? AND answer.to_agent=?
+          AND (
+            (answer.correlation_id=? AND (
+                answer.answer_to_message_id IS NULL OR answer.answer_to_message_id=?
+                OR ?
+            ))
+            OR (answer.answer_to_message_id=?
+                AND (answer.correlation_id IS NULL OR answer.correlation_id=?))
+            OR (? AND answer.correlation_id IS NULL AND answer.answer_to_message_id IS NULL
+                AND answer.created_at>=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM messages AS competing
+                    WHERE competing.thread_id=answer.thread_id AND competing.message_type='ask'
+                      AND competing.from_agent=answer.to_agent AND competing.to_agent=answer.from_agent
+                      AND competing.message_id<>? AND competing.created_at<=answer.created_at
+                      AND competing.expects_response=1
+                      AND competing.status IN ('queued','delivered','acked')
+                      AND (competing.expires_at IS NULL OR competing.expires_at>answer.created_at)
+                ))
+          )
+        ORDER BY CASE WHEN answer.correlation_id IS NULL AND answer.answer_to_message_id IS NULL
+                      THEN 1 ELSE 0 END,
+                 answer.created_at ASC, answer.message_id ASC
+        LIMIT 1
+        """,
+        (ask["thread_id"], ask["to_agent"], ask["from_agent"], ask_corr, ask_id,
+         remote_answer, ask_id, ask_id, allow_unlinked, ask["created_at"], ask_id),
+    ).fetchone()
+
+
 def sweep_nudges(conn: sqlite3.Connection) -> tuple[int, int]:
     """Return (nudges, stale) counts for overdue asks without a linked answer.
 
@@ -200,13 +248,7 @@ def sweep_nudges(conn: sqlite3.Connection) -> tuple[int, int]:
         (ts, ts),
         ).fetchall()
         for ask in asks:
-            ask_corr = ask["correlation_id"] or ask["message_id"]
-            has_answer = conn.execute(
-                "SELECT 1 FROM messages WHERE message_type='answer' AND "
-                "(answer_to_message_id=? OR (correlation_id IS NOT NULL AND correlation_id=?)) LIMIT 1",
-                (ask["message_id"], ask_corr),
-            ).fetchone() is not None
-            if has_answer:
+            if _find_answer_for_ask(conn, ask) is not None:
                 conn.execute("UPDATE messages SET expects_response=0 WHERE message_id=?", (ask["message_id"],))
                 continue
             ncount = int(ask["nudge_count"] or 0)

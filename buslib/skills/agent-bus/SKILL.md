@@ -160,15 +160,15 @@ the Cursor session wakes itself.
    /path/to/python -m buslib.cursor_wake consume --agent-id <id> [--state-dir <dir>] <message-id>
    ```
 
-`watch` prints one `AGENT_LOOP_WAKE_agentbus` line per batch. While a turn is
-running, `postToolUse` introduces only new pointers through `additional_context`.
-If a tool runs longer than 60 seconds, the watcher may wake first and the next
-`postToolUse` still inserts the pointer. The same ID can therefore appear on
-both paths: handle it idempotently and `consume` it after processing. After
-`stop`, `sessionEnd`, or 60 seconds without hook events, unconsumed pointers
-are retried with per-ID backoff (60 seconds initially, then up to 15 minutes);
-new pointers get priority while due retries retain a slot. Restart the watcher
-after upgrading the bus.
+`watch` prints one `AGENT_LOOP_WAKE_agentbus` line per batch. During a turn,
+`postToolUse` inserts new and due unconsumed pointers through
+`additional_context`. If a tool runs longer than 60 seconds, the watcher may
+wake first and the next `postToolUse` still inserts the pointer. The same ID
+can appear on both paths or be retried: handle it idempotently and `consume`
+it after processing. Both paths use bounded per-ID retry delays, initially 60
+seconds and up to 15 minutes. A wake or hook attempt is not confirmation.
+Use `cursor_wake pending` to inspect the full backlog, and consume only IDs
+actually handled. Restart the watcher after upgrading the bus.
 
 `up` registers the agent, starts a detached notifier, and is idempotent. It
 prints JSON on stdout; audit events go to stderr. Check the binding with:

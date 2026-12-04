@@ -135,7 +135,9 @@ def handle(handler: Any, peer) -> None:
             handler._send(400, {"ok": False, "error": "invalid correlation_id"})
             return
     mtype = message.get("message_type", "text")
-    expects = 1 if message.get("expects_response") or mtype == "ask" else 0
+    requested_reply = message.get("expects_response")
+    # Older peers may omit the field; explicit false must survive handoff.
+    expects = int(mtype == "ask") if requested_reply is None else int(bool(requested_reply))
     now_ts = now()
     try:
         response_deadline = message.get("response_deadline")

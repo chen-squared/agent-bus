@@ -68,7 +68,7 @@ def _run(root: Path, iso_root: Path) -> None:
     check("postToolUse names the unread pointer", hook_id in running.get("additional_context", ""))
     check("a fresh heartbeat is quiet", drain_once(store) == [])
     check("another conversation gets nothing", hook(store, {"hook_event_name": "postToolUse", "conversation_id": "other", "generation_id": "g9", "tool_input": {"command": "echo hi"}}) == {})
-    check("the same generation is not inserted twice", hook(store, {
+    check("a hook attempt is not retried inside its backoff", hook(store, {
         "hook_event_name": "postToolUse",
         "conversation_id": "conv-1",
         "generation_id": "g1",
@@ -87,7 +87,9 @@ def _run(root: Path, iso_root: Path) -> None:
     check("sessionEnd sends nothing", ended == {})
     other = hook(store, {"hook_event_name": "sessionEnd", "session_id": "someone-else"})
     check("another session ending does not unbind this one", other == {} and store.read_state()["conversation_id"] == "conv-1")
-    check("idle watcher does not repeat pointers just supplied by the hook", drain_once(store) == [])
+    idle_rows = drain_once(store)
+    check("hook attempts do not suppress independent watcher attempts",
+          [row["id"] for row in idle_rows] == [hook_id, second_id])
 
     consume(store, [hook_id, second_id])
     check("consume drops that pointer", store.pending(store.read_state()) == [])
@@ -105,11 +107,13 @@ def _run(root: Path, iso_root: Path) -> None:
     check("an idle watcher batches direct and full-length digest IDs", [row["id"] for row in woken] == [fresh_id, digest_id])
     check("the batch generates one wake line", capture.getvalue().count(WAKE_PREFIX) == 1)
     check("the wake line is not printed twice", drain_once(store) == [])
-    check("the watcher and hook share notice state", hook(store, {"hook_event_name": "postToolUse", "conversation_id": "conv-1"}) == {})
+    hook_notice = hook(store, {"hook_event_name": "postToolUse", "conversation_id": "conv-1"}).get("additional_context", "")
+    check("watcher attempts do not suppress independent hook attempts",
+          fresh_id in hook_notice and digest_id in hook_notice)
     consume(store, [fresh_id, digest_id])
     check("consume accepts full-length digest IDs", store.pending(store.read_state()) == [])
 
-    # Two watchers reading while the first is emitting used to deliver twice.
+    # Claims are committed before output, without holding the state lock.
     race_store = Store("dev-cursor", iso_root / "watch-race")
     race_store.initialize()
     race_store.inbox.write_text(NEW)
@@ -130,11 +134,20 @@ def _run(root: Path, iso_root: Path) -> None:
                 held_during_emission = True
             else:
                 held_during_emission = False
-        check("a watcher holds the state lock while emitting", held_during_emission)
+        check("a watcher releases the state lock before emitting", not held_during_emission)
         second = pool.submit(drain_once, race_store)
-        release.set()
+        try:
+            try:
+                second_rows = second.result(1)
+                second_finished = True
+            except TimeoutError:
+                second_rows = None
+                second_finished = False
+        finally:
+            release.set()
         first.result(2)
         second.result(2)
+        check("a concurrent watcher is not blocked by stdout", second_finished and second_rows == [])
         check("concurrent watchers claim one wake", emit.call_count == 1)
 
     # Multi-session isolation: global hooks fire for every Cursor session, so

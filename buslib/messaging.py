@@ -18,7 +18,7 @@ from .db import (
     scoped_idempotency_key, tx,
 )
 from .groups import _group_require_member
-from .maintenance import sweep_expired, sweep_nudges
+from .maintenance import _find_answer_for_ask, sweep_expired, sweep_nudges
 from .remote import _handoff_peer
 from .validation import validate_id
 
@@ -494,6 +494,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     answer_row = None
     stale = False
     last_wait_sweep = 0.0
+    waiting_ask = conn.execute("SELECT * FROM messages WHERE message_id=?", (message_id,)).fetchone()
     while time.time() < deadline:
         if time.time() - last_wait_sweep >= 2:
             sweep_nudges(conn)
@@ -503,32 +504,24 @@ def cmd_ask(args: argparse.Namespace) -> int:
         if status_row and status_row["status"] == "stale":
             stale = True
             break
-        # Correlation survives the daemon hop; the old query required
-        # from_agent == the local recipient id, so an answer arriving as
-        # bob@peer never matched. Keep the old answer_to fallback for rows
-        # written before correlation_id existed.
-        remote_from = f"{args.to_agent}@{remote_peer}" if remote_peer else ""
-        rows = conn.execute(
-            """
-            SELECT * FROM messages
-            WHERE thread_id=? AND message_type='answer' AND from_agent IN (?,?)
-              AND (
-                    correlation_id=?
-                 OR (correlation_id IS NULL AND created_at >= ?
-                     AND (answer_to_message_id=? OR answer_to_message_id IS NULL))
-              )
-            ORDER BY created_at ASC LIMIT 1
-            """,
-            (thread_id, args.to_agent, remote_from, message_id, now_ts, message_id),
-        ).fetchall()
-        if rows:
-            answer_row = rows[0]
+        # Older peers can send completely unlinked answers. Preserve the
+        # waiter's existing fallback, but still require the exact parties and
+        # thread. Sweeps require a link so one ambiguous reply cannot silently
+        # suppress several outstanding asks.
+        answer_row = _find_answer_for_ask(conn, waiting_ask, allow_unlinked=True)
+        if answer_row is not None:
             break
         time.sleep(0.5)
     if stale:
         print(json_dumps({"ok": False, "stale": True, "message_id": message_id, "thread_id": thread_id, "hint": f"agent-bus thread {thread_id}"}))
     elif answer_row is not None:
-        print(json_dumps({"ok": True, "message_id": message_id, "thread_id": thread_id, "answer": row_to_dict(answer_row)}))
+        wait_result = {"ok": True, "message_id": message_id, "thread_id": thread_id, "answer": row_to_dict(answer_row)}
+        if answer_row["correlation_id"] is None and answer_row["answer_to_message_id"] is None:
+            wait_result["warning"] = (
+                "Unlinked legacy answer matched only by sender, recipient and thread; "
+                "it may answer another ask and will not clear nudge state."
+            )
+        print(json_dumps(wait_result))
     else:
         print(json_dumps({"ok": True, "timeout": True, "message_id": message_id, "thread_id": thread_id, "hint": f"agent-bus thread {thread_id}"}))
     conn.close()
@@ -545,27 +538,52 @@ def cmd_answer(args: argparse.Namespace) -> int:
         raise SystemExit(f"error: unknown thread {args.thread_id}")
     to = args.to_agent
     answer_to = args.answer_to
-    ask_row = None
-    if answer_to:
-        ask_row = conn.execute(
+    reference = None
+    if to == "":
+        conn.close()
+        raise SystemExit("error: --to must not be empty")
+    if answer_to is not None:
+        reference = conn.execute(
             """SELECT message_id,correlation_id,from_agent,to_agent,message_type
                FROM messages WHERE thread_id=? AND message_id=?""",
             (args.thread_id, answer_to),
         ).fetchone()
+        if reference is None and answer_to:
+            # A peer may refer to the original ID rather than the ID assigned
+            # by our handoff. Resolve it only to an incoming remote message in
+            # this thread; never accept an arbitrary correlation string.
+            sql = """SELECT message_id,correlation_id,from_agent,to_agent,message_type
+                     FROM messages WHERE thread_id=? AND correlation_id=? AND to_agent=?
+                       AND instr(from_agent, '@')>0 AND from_agent<>?
+                       AND from_agent<>'system' AND message_type<>'system'"""
+            params = [args.thread_id, answer_to, args.from_agent, args.from_agent]
+            if to is not None:
+                sql += " AND from_agent=?"
+                params.append(to)
+            matches = conn.execute(sql + " LIMIT 2", params).fetchall()
+            if len(matches) > 1:
+                conn.close()
+                raise SystemExit("error: --answer-to is ambiguous; use the local message ID")
+            reference = matches[0] if matches else None
+        if (reference is None or reference["to_agent"] != args.from_agent
+                or reference["from_agent"] in {args.from_agent, "system"}
+                or reference["message_type"] == "system"):
+            conn.close()
+            raise SystemExit("error: --answer-to must identify an incoming non-system message in this thread")
+        if to is not None and to != reference["from_agent"]:
+            conn.close()
+            raise SystemExit("error: --to conflicts with the sender of --answer-to")
+        to = reference["from_agent"]
+        answer_to = reference["message_id"]
     if not to:
-        if answer_to:
-            # A specific message takes priority over later participants.
-            other = ask_row
-        else:
-            other = conn.execute(
-                """SELECT from_agent,to_agent,message_type FROM messages
-                   WHERE thread_id=? AND to_agent=? AND from_agent<>?
-                     AND message_type<>'system'
-                   ORDER BY created_at DESC, message_id DESC LIMIT 1""",
-                (args.thread_id, args.from_agent, args.from_agent),
-            ).fetchone()
-        if (other is None or other["to_agent"] != args.from_agent
-                or other["from_agent"] == args.from_agent or other["message_type"] == "system"):
+        other = conn.execute(
+            """SELECT from_agent FROM messages
+               WHERE thread_id=? AND to_agent=? AND from_agent<>?
+                 AND from_agent<>'system' AND message_type<>'system'
+               ORDER BY created_at DESC, message_id DESC LIMIT 1""",
+            (args.thread_id, args.from_agent, args.from_agent),
+        ).fetchone()
+        if other is None:
             conn.close()
             raise SystemExit("error: cannot derive recipient from thread; provide --to")
         to = other["from_agent"]
@@ -593,23 +611,30 @@ def cmd_answer(args: argparse.Namespace) -> int:
     message_id = str(uuid.uuid4())
     outbox_id: str | None = None
     payload = _build_payload(args.text, kind="answer", metadata=args.metadata)
-    if not answer_to:
+    if answer_to is None:
         # Do not correlate to an ask made by/to another thread participant.
-        ask_row = conn.execute(
-            """SELECT message_id,correlation_id FROM messages
+        reference = conn.execute(
+            """SELECT message_id,correlation_id,from_agent FROM messages
                WHERE thread_id=? AND message_type='ask' AND from_agent=? AND to_agent=?
+                 AND from_agent<>'system' AND from_agent<>to_agent
                ORDER BY created_at DESC, message_id DESC LIMIT 1""",
             (args.thread_id, message_to, args.from_agent),
         ).fetchone()
-        answer_to = ask_row["message_id"] if ask_row else None
+        answer_to = reference["message_id"] if reference else None
     # correlation_id is the id the asker knows. A remote ask's local row has a
     # locally generated message_id, but preserves the sender's correlation id
-    # through the outbox/handoff envelope, so `ask --wait` can still match.
+    # through the outbox/handoff envelope, so `ask --wait` can still match. If
+    # a legacy remote message has no correlation, its locally remapped ID is
+    # meaningless to the sender; leave it unlinked for the legacy fallback.
     correlation_id = None
-    if ask_row is not None:
-        correlation_id = ask_row["correlation_id"] or ask_row["message_id"]
-    elif answer_to:
-        correlation_id = answer_to
+    unlinked_remote = False
+    if reference is not None:
+        correlation_id = reference["correlation_id"] or None
+        if correlation_id is None:
+            if "@" in reference["from_agent"]:
+                unlinked_remote = True
+            else:
+                correlation_id = reference["message_id"]
     try:
         with tx(conn):
             _insert_message(
@@ -646,6 +671,11 @@ def cmd_answer(args: argparse.Namespace) -> int:
             conn, outbox_id=outbox_id, remote_peer=remote_peer
         )
     result = {"ok": True, "message_id": message_id, "thread_id": args.thread_id, "to": to, "type": "answer"}
+    if unlinked_remote:
+        result["warning"] = (
+            "The remote message has no original correlation; the reply may be ambiguous "
+            "and may not clear nudge state on the sender."
+        )
     if remote_result:
         result["remote"] = remote_result
     print(json_dumps(result))

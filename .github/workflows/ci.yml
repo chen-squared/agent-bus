@@ -52,6 +52,10 @@ jobs:
         run: python3 probe_group_catch_up.py
       - name: Cursor wake probe
         run: python3 probe_cursor_wake.py
+      - name: Wake and routing regression tests
+        run: |
+          python3 -m pip install --quiet pytest
+          python3 -m pytest -q tests
       - name: Codex wake probe
         run: python3 probe_codex_wake.py
       - name: Antigravity wake probe
