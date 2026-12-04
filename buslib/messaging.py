@@ -544,23 +544,31 @@ def cmd_answer(args: argparse.Namespace) -> int:
         conn.close()
         raise SystemExit(f"error: unknown thread {args.thread_id}")
     to = args.to_agent
-    if not to:
-        # Prefer the most recent participant other than the answerer; fall
-        # back to the thread starter only when no other participant exists.
-        other = conn.execute(
-            "SELECT from_agent FROM messages WHERE thread_id=? AND from_agent<>? ORDER BY created_at DESC, message_id DESC LIMIT 1",
-            (args.thread_id, args.from_agent),
+    answer_to = args.answer_to
+    ask_row = None
+    if answer_to:
+        ask_row = conn.execute(
+            """SELECT message_id,correlation_id,from_agent,to_agent,message_type
+               FROM messages WHERE thread_id=? AND message_id=?""",
+            (args.thread_id, answer_to),
         ).fetchone()
-        if other is not None:
-            to = other["from_agent"]
+    if not to:
+        if answer_to:
+            # A specific message takes priority over later participants.
+            other = ask_row
         else:
-            first = conn.execute(
-                "SELECT from_agent FROM messages WHERE thread_id=? ORDER BY created_at ASC LIMIT 1", (args.thread_id,)
+            other = conn.execute(
+                """SELECT from_agent,to_agent,message_type FROM messages
+                   WHERE thread_id=? AND to_agent=? AND from_agent<>?
+                     AND message_type<>'system'
+                   ORDER BY created_at DESC, message_id DESC LIMIT 1""",
+                (args.thread_id, args.from_agent, args.from_agent),
             ).fetchone()
-            if first is None:
-                conn.close()
-                raise SystemExit("error: cannot derive recipient from empty thread")
-            to = first["from_agent"]
+        if (other is None or other["to_agent"] != args.from_agent
+                or other["from_agent"] == args.from_agent or other["message_type"] == "system"):
+            conn.close()
+            raise SystemExit("error: cannot derive recipient from thread; provide --to")
+        to = other["from_agent"]
     remote_peer = None
     if "@" in to:
         remote_to, remote_peer = to.split("@", 1)
@@ -585,16 +593,13 @@ def cmd_answer(args: argparse.Namespace) -> int:
     message_id = str(uuid.uuid4())
     outbox_id: str | None = None
     payload = _build_payload(args.text, kind="answer", metadata=args.metadata)
-    answer_to = args.answer_to
-    ask_row = None
-    if answer_to:
+    if not answer_to:
+        # Do not correlate to an ask made by/to another thread participant.
         ask_row = conn.execute(
-            "SELECT message_id,correlation_id FROM messages WHERE message_id=?", (answer_to,)
-        ).fetchone()
-    else:
-        ask_row = conn.execute(
-            "SELECT message_id,correlation_id FROM messages WHERE thread_id=? AND message_type='ask' ORDER BY created_at DESC LIMIT 1",
-            (args.thread_id,),
+            """SELECT message_id,correlation_id FROM messages
+               WHERE thread_id=? AND message_type='ask' AND from_agent=? AND to_agent=?
+               ORDER BY created_at DESC, message_id DESC LIMIT 1""",
+            (args.thread_id, message_to, args.from_agent),
         ).fetchone()
         answer_to = ask_row["message_id"] if ask_row else None
     # correlation_id is the id the asker knows. A remote ask's local row has a

@@ -205,10 +205,13 @@ Generic command adapter: you supply a one-shot hook for a single message; the
 
 `agent-bus cursor` delivers pointer batches through `AGENT_LOOP_WAKE_agentbus`
 on stdout when the conversation is idle. During a turn, `postToolUse` inserts
-only newly arrived pointers. Both paths track the same message IDs. `stop` and
-`sessionEnd` mark the conversation idle. A pending pointer becomes eligible
-for a retry after 60 seconds, once the turn stops or hook events go quiet.
-Pointers already in the inbox on first launch remain pending.
+new pointers. If a tool runs longer than 60 seconds, a fallback watcher wake
+does not prevent insertion by the next `postToolUse`: the same ID may appear
+on both paths, so handle it idempotently and `consume` it after processing.
+`stop` and `sessionEnd` mark the conversation idle. Unconsumed pointers are
+retried, starting at 60 seconds and backing off per ID up to 15 minutes; new
+pointers get priority while due retries retain a slot. Pointers already in the
+inbox on first launch remain pending.
 
 Because Cursor `~/.cursor/hooks.json` is global across all sessions, `hook`
 only binds `conversation_id` when a conversation runs `watch` for that hook's

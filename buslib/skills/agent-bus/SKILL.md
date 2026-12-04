@@ -162,9 +162,13 @@ the Cursor session wakes itself.
 
 `watch` prints one `AGENT_LOOP_WAKE_agentbus` line per batch. While a turn is
 running, `postToolUse` introduces only new pointers through `additional_context`.
-Both paths track the same IDs. After `stop`, `sessionEnd`, or 60 seconds without
-hook events, the watcher can retry pointers that remain pending 60 seconds
-after their last notice. Restart the watcher after upgrading the bus.
+If a tool runs longer than 60 seconds, the watcher may wake first and the next
+`postToolUse` still inserts the pointer. The same ID can therefore appear on
+both paths: handle it idempotently and `consume` it after processing. After
+`stop`, `sessionEnd`, or 60 seconds without hook events, unconsumed pointers
+are retried with per-ID backoff (60 seconds initially, then up to 15 minutes);
+new pointers get priority while due retries retain a slot. Restart the watcher
+after upgrading the bus.
 
 `up` registers the agent, starts a detached notifier, and is idempotent. It
 prints JSON on stdout; audit events go to stderr. Check the binding with:
@@ -218,8 +222,9 @@ agent-bus send --from <me> --to <peer> --text 'follow-up' --thread-id <thread>
 # Ask and wait for an answer (the answer is also injected as a message).
 agent-bus ask --from <me> --to <peer> --text 'question' --wait --timeout 180
 
-# Answer the asker. Always pass --to; do not rely on thread routing.
-agent-bus answer --thread-id <thread> --from <me> --to <peer> --text 'answer'
+# Answer the asker; use --answer-to to disambiguate multiple asks.
+agent-bus answer --thread-id <thread> --from <me> --to <peer> \
+  --answer-to <message-id> --text 'answer'
 
 # Inspect state.
 agent-bus inbox --agent-id <me>
