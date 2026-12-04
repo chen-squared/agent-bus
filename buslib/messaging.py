@@ -523,7 +523,19 @@ def cmd_ask(args: argparse.Namespace) -> int:
             )
         print(json_dumps(wait_result))
     else:
-        print(json_dumps({"ok": True, "timeout": True, "message_id": message_id, "thread_id": thread_id, "hint": f"agent-bus thread {thread_id}"}))
+        wait_result = {"ok": True, "timeout": True, "message_id": message_id, "thread_id": thread_id, "hint": f"agent-bus thread {thread_id}"}
+        if remote_peer is not None and conn.execute(
+            """SELECT 1 FROM messages
+               WHERE thread_id=? AND message_type='answer' AND from_agent=? AND to_agent=?
+                 AND created_at>=? AND correlation_id IS NOT NULL AND correlation_id<>?
+               LIMIT 1""",
+            (thread_id, message_to, args.from_agent, now_ts, message_id),
+        ).fetchone():
+            wait_result["warning"] = (
+                "An answer from the expected peer had a different correlation and was not matched; "
+                "older peers may use a remapped ID. Inspect the thread."
+            )
+        print(json_dumps(wait_result))
     conn.close()
     return 0
 

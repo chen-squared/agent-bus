@@ -405,12 +405,13 @@ def test_explicit_remote_reference_preserves_original_correlation_and_envelope(w
 
 
 @pytest.mark.parametrize("explicit_to", [False, True])
-def test_remote_original_correlation_can_resolve_to_the_incoming_local_message(world, explicit_to):
+@pytest.mark.parametrize("kind", ["ask", "text"])
+def test_remote_original_correlation_can_resolve_to_the_incoming_local_message(world, explicit_to, kind):
     cli, db = world
     add_peer(cli)
     cli("send", "--from", "bob", "--to", "bob", "--text", "seed",
         "--thread-id", "remote-thread", actor="bob")
-    insert_message(db, "remote-thread", "local-ask", "alice@remote", "bob", "ask",
+    insert_message(db, "remote-thread", "local-ask", "alice@remote", "bob", kind,
                    "original-correlation")
     args = ["answer", "--thread-id", "remote-thread", "--from", "bob",
             "--answer-to", "original-correlation", "--text", "reply"]
@@ -572,6 +573,28 @@ def test_wait_times_out_when_only_an_improper_answer_exists(world, target, sende
         insert_message(db, "wait-thread", "wrong", sender, recipient, "answer", ask_id)
         result = finish_wait(process)
         assert result["timeout"] is True
+        assert "answer" not in result
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
+def test_wait_warns_about_an_unmatched_remote_correlation(world):
+    cli, db = world
+    add_peer(cli)
+    process = cli("ask", "--from", "alice", "--to", "bob@remote", "--text", "question",
+                  "--thread-id", "wait-thread", "--wait", "--timeout", "1",
+                  actor="alice", background=True)
+    try:
+        wait_for_ask(db, "wait-thread", process)
+        # Older peers could use their remapped local ID as the correlation. It
+        # cannot safely identify this ask, but should not be silently ignored.
+        insert_message(db, "wait-thread", "legacy-answer", "bob@remote", "alice",
+                       "answer", "peer-local-ask-id")
+        result = finish_wait(process)
+        assert result["timeout"] is True
+        assert "different correlation" in result["warning"]
         assert "answer" not in result
     finally:
         if process.poll() is None:
