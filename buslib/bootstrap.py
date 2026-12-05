@@ -34,7 +34,9 @@ from .adapters.antigravity import (
     resolve_csrf_token,
     resolve_daemon_dir,
 )
+from .adapters.base import AdapterError
 from .adapters.codex import codex_thread_id
+from .adapters.grok import GrokAdapter, grok_session_id, grok_socket_path
 from .agents import cmd_register, resolve_opencode_cli
 from .config import BUS_HOME, ensure_home, home_info, json_dumps, log_dir, run_dir
 from .db import connect, db_path
@@ -337,6 +339,8 @@ def _notifier_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--cli", args.cli]
     if args.codex_remote:
         argv += ["--codex-remote", args.codex_remote]
+    if args.adapter == "grok":
+        argv += ["--grok-socket", args.grok_socket]
     if args.adapter == "antigravity" and args.antigravity_ls_address:
         argv += ["--antigravity-ls-address", args.antigravity_ls_address]
     if args.adapter == "antigravity" and getattr(args, "antigravity_rediscover", None) is not None:
@@ -475,9 +479,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         raise SystemExit("error: --agent-id or AGENT_BUS_AGENT is required")
     ensure_home()
     validate_id("agent_id", args.agent_id)
-    adapter = args.adapter or (args.agent_type if args.agent_type in {"codex", "antigravity"} else "opencode")
-    if adapter not in {"opencode", "codex", "antigravity", "tmux", "command"}:
-        raise SystemExit(f"error: unknown adapter {adapter!r}; expected opencode, codex, antigravity, tmux, or command")
+    adapter = args.adapter or (args.agent_type if args.agent_type in {"codex", "grok", "antigravity"} else "opencode")
+    if adapter not in {"opencode", "codex", "grok", "antigravity", "tmux", "command"}:
+        raise SystemExit(f"error: unknown adapter {adapter!r}; expected opencode, codex, grok, antigravity, tmux, or command")
     args.adapter = adapter
     args.agent_type = args.agent_type or _infer_agent_type(adapter)
     args.cwd = str(Path(args.cwd or os.getcwd()).expanduser().resolve())
@@ -494,7 +498,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if not (1 <= int(args.daemon_port) <= 65535):
         raise SystemExit("error: --daemon-port must be in 1..65535")
 
-    if adapter in {"opencode", "codex", "antigravity"} and not args.session_id:
+    if adapter in {"opencode", "codex", "grok", "antigravity"} and not args.session_id:
         # A previous registration may already hold the binding. Check before
         # failing so `up` remains idempotent after a restart.
         conn = connect()
@@ -510,6 +514,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
     if adapter == "codex":
         args.session_id = codex_thread_id(args.session_id)
+    if adapter == "grok":
+        args.session_id = grok_session_id(args.session_id)
+        args.grok_socket = grok_socket_path(args.grok_socket)
     ag_csrf = ""
     ag_pinned = False
     ag_configured_ls_address: str | None = None
@@ -553,8 +560,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
     if adapter == "tmux" and not args.tmux_target:
         raise SystemExit("error: --tmux-target is required for the tmux adapter")
-    if args.verify_session and adapter not in {"opencode", "antigravity"}:
-        raise SystemExit("error: --verify-session is only supported for the opencode and antigravity adapters")
+    if args.verify_session and adapter not in {"opencode", "grok", "antigravity"}:
+        raise SystemExit("error: --verify-session is only supported for the opencode, grok and antigravity adapters")
 
     session_probe: dict[str, Any] | None = None
     if adapter == "opencode":
@@ -577,6 +584,14 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "(use --verify-session to make this fatal)",
                 file=sys.stderr,
             )
+    elif adapter == "grok":
+        try:
+            session_probe = GrokAdapter(args.session_id, args.cwd, args.grok_socket).probe()
+        except AdapterError as exc:
+            if args.verify_session:
+                raise SystemExit(f"error: Grok session verification failed: {exc}") from None
+            session_probe = {"ok": False, "probe_error": str(exc)}
+            print(f"warning: Grok session probe failed: {exc}", file=sys.stderr)
     elif adapter == "antigravity":
         if ag_discovered_probe is not None:
             session_probe = ag_discovered_probe
@@ -622,7 +637,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         env["ANTIGRAVITY_CSRF_TOKEN"] = ag_csrf
     existing = _find_notifier(args.agent_id)
     if existing is not None and not args.force:
-        if adapter in {"codex", "antigravity"}:
+        if adapter in {"codex", "grok", "antigravity"}:
             try:
                 binding = json.loads(Path(existing["pid_file"]).read_text())
             except (OSError, ValueError):
@@ -631,6 +646,11 @@ def cmd_up(args: argparse.Namespace) -> int:
                 expected = (adapter, args.session_id, args.codex_remote)
                 actual = (
                     binding.get("adapter"), binding.get("session_id"), binding.get("codex_remote"),
+                ) if isinstance(binding, dict) else None
+            elif adapter == "grok":
+                expected = (adapter, args.session_id, args.grok_socket, args.cwd)
+                actual = (
+                    binding.get("adapter"), binding.get("session_id"), binding.get("grok_socket"), binding.get("cwd"),
                 ) if isinstance(binding, dict) else None
             else:
                 expected_bind_addr = (
@@ -708,6 +728,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             "adapter": adapter,
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
+            "grok_socket": args.grok_socket if adapter == "grok" else None,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
             "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
             "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
@@ -747,6 +768,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             "adapter": adapter,
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
+            "grok_socket": args.grok_socket if adapter == "grok" else None,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
             "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
             "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
@@ -838,6 +860,7 @@ One-command start (registers the agent and starts a detached notifier):
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...>
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --verify-session
   agent-bus up --agent-id <id> --adapter codex --session-id <thread-uuid>
+  agent-bus up --agent-id <id> --adapter grok --session-id <session-uuid> --verify-session
   agent-bus up --agent-id <id> --adapter antigravity --session-id <conversation-uuid>
   agent-bus up --agent-id <id> --agent-type command --notify-cmd '<your hook>'
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --daemon

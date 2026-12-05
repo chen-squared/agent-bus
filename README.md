@@ -13,6 +13,7 @@ You are one participant. Use your own `agent_id`, tier, endpoint, and token.
 - Discover endpoint:
   - OpenCode: use your session id from `opencode session list`; `OPENCODE_SESSION_ID` is the likely source.
   - Codex: use the target thread UUID. In that thread's shell it is available as `CODEX_THREAD_ID`.
+  - Grok Build CLI: use the target session UUID from `grok sessions list` or the resume command Grok prints for the session.
   - Antigravity: use the target conversation UUID. In that conversation's shell it is available as `ANTIGRAVITY_CONVERSATION_ID`.
   - tmux: use `tmux ls` (e.g. `1:0.0`).
   - command adapter: configure `AGENT_NOTIFY_CMD`.
@@ -139,6 +140,61 @@ The notifier sends a compact pointer (for `agent-bus message show`, or `group me
 `acked` means the App Server accepted the pointer. The notifier logs
 `steered … into turn …` or `accepted … via turn/start (…)` with the turn ID.
 Both routes deliver directly to the App Server without writing a Codex queue item.
+
+### Grok Build CLI wake
+
+The `grok` adapter uses Grok Build's local Agent Host. It was verified with
+the unified Grok Build CLI `2.0.13` and requires `curl` with HTTP/2 support.
+From the session's workspace, open the target chat in shared daemon mode.
+If another CLI instance already owns it, close that instance first.
+
+```bash
+grok --leader --resume "$SID"
+```
+
+From a second terminal, register its notifier using the same workspace.
+
+```bash
+agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
+  --cwd /path/to/workspace --verify-session --quiet
+```
+
+This starts the regular agent-bus notifier. Grok's Agent Host handles incoming
+pointers without a shell watcher or hooks in the conversation. Use `--grok-socket`
+or `AGENT_BUS_GROK_SOCKET` to select another local Unix socket owned by your user.
+The default is `leader.sock.daemon` under `${GROK_HOME:-$HOME/.grok}`. With a custom
+Grok `--leader-socket`, pass that path with `.daemon` appended. Check it with
+`grok agent-host status --socket /path/to/leader.sock.daemon`.
+
+When the session is idle, the notifier starts a turn. During an active turn,
+it steers into that turn. If Grok falls back to a queued turn during a race,
+the notifier cancels that queued copy before retrying. A copy already running
+is kept. When the session is awaiting user input, the pointer stays pending
+in agent-bus. `acked` records acceptance by Agent Host. An actual reply confirms
+the agent handled the message.
+
+To receive wakes after closing all Grok terminal windows, start the shared
+leader independently before opening the session. If an automatically started
+leader is still listening, close its windows and wait for it to exit first.
+Run this command under your service manager or in a dedicated terminal.
+
+```bash
+GROK_SHARED_DAEMON=1 GROK_SHARED_DAEMON_KEEP_ALIVE=1 \
+  grok agent leader --no-exit-on-disconnect --relay-on-demand
+```
+
+Use the same Grok profile and leader socket when opening the TUI and when
+binding the notifier. The TUI can attach and close while the independently
+started service keeps delivering messages to the saved session. Start a new
+session with `grok --leader --session-id "$SID"` and send its first prompt
+before binding it.
+
+The unified CLI can read `.cursor/hooks.json`. In `2.0.13`, it skips the flat
+Cursor `postToolUse` entries used by the legacy adapter. The Grok Build desktop
+Agents Window still documents its Cursor hooks. Its background Shell wake and
+compatibility with this adapter are unverified.
+See the [Terminal UI hook contract](https://docs.grok.com/build/features/hooks)
+and the [Agents Window hook contract](https://docs.grok.com/build/agents-window/hooks).
 
 ### Antigravity wake
 
@@ -386,6 +442,7 @@ The CLI is universal. The adapter determines how delivery happens:
 
 - `opencode`: session.prompt on a session id (dynamically re-resolves the newest versioned desktop `opencode-cli` when `--cli` is not pinned)
 - `codex`: starts an idle turn or steers an active turn through the shared App Server
+- `grok`: delivers a pointer to a workspace-scoped Grok Build CLI session through its existing Agent Host socket
 - `antigravity`: verifies conversation state via `ConversationService/GetConversation` and delivers pointer prompts via `agentapi send-message`
 - `command`: runs `AGENT_NOTIFY_CMD` template with placeholders; official generic reference path below
 - `tmux`: pane injection after idle check (final fallback only; prefer a command or inbox-file listener because terminal injection races typing)

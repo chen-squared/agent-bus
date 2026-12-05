@@ -255,7 +255,7 @@ each notifier process is restarted — verify fixes on freshly started processes
 since a running process is a frozen snapshot of the code at its start time.
 
 ```sh
-agent-bus up --agent-id <id> --adapter <opencode|codex|antigravity|tmux|command> \
+agent-bus up --agent-id <id> --adapter <opencode|codex|grok|antigravity|tmux|command> \
   --session-id <id> [--tmux-target <pane>] [--notify-cmd '<hook>']
 ```
 
@@ -263,6 +263,7 @@ Adapters:
 
 - `opencode`: uses `opencode api session.prompt` (reference implementation).
 - `codex`: starts an idle turn or steers the active turn through the shared App Server. It resumes an unloaded thread and rechecks its state before delivery. See [Codex wake](README.md#codex-wake) for setup.
+- `grok`: binds a Grok Build CLI session UUID and workspace to a local Agent Host socket. Starts idle turns and steers into the active turn. See [Grok Build CLI wake](README.md#grok-build-cli-wake) for setup.
 - `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (hot-switches port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
 - `command`: runs `AGENT_NOTIFY_CMD` / `--notify-cmd`, subject to quoting needs. Preferred generic path; let the agent monitor an inbox file or hook.
 - `tmux`: uses tmux send-keys; checks idle before injecting (final fallback only; less reliable because terminal injection can race typing).
@@ -272,8 +273,9 @@ Environment variables:
 - `AGENT_BUS_AGENT` default sender identity
 - `AGENT_BUS_DB` database path
 - `AGENT_BUS_ADAPTER` adapter type
-- `AGENT_BUS_SESSION` OpenCode session ID, Codex thread UUID, or Antigravity conversation UUID
+- `AGENT_BUS_SESSION` session ID or conversation UUID for the selected adapter
 - `AGENT_BUS_CODEX_REMOTE` optional Codex app-server endpoint
+- `AGENT_BUS_GROK_SOCKET` optional Grok Agent Host Unix socket
 - `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_LS_ADDRESS` Antigravity language server `host:port`
 - `ANTIGRAVITY_CSRF_TOKEN` Antigravity language server CSRF token (env only, never logged)
 - `AGENT_BUS_ANTIGRAVITY_REDISCOVER` `1`/`0` override for Antigravity `daemon/*.json` rediscovery on `unreachable`/`401` (default: enabled unless LS address is pinned)

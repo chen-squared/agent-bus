@@ -113,6 +113,7 @@ class Bus:
         tmux_target: str | None = None,
         notify_cmd: str | None = None,
         codex_remote: str | None = None,
+        grok_socket: str | None = None,
         antigravity_ls_address: str | None = None,
         antigravity_rediscover: bool | None = None,
         cwd: str | None = None,
@@ -127,7 +128,7 @@ class Bus:
     ) -> dict[str, Any]:
         agent = self._require_agent()
         if adapter is None:
-            adapter = agent_type if agent_type in {"opencode", "codex", "antigravity", "tmux", "command"} else "opencode"
+            adapter = agent_type if agent_type in {"opencode", "codex", "grok", "antigravity", "tmux", "command"} else "opencode"
         argv: list[Any] = [
             "up", "--agent-id", agent, "--adapter", adapter,
             "--daemon-port", daemon_port,
@@ -142,6 +143,8 @@ class Bus:
             argv += ["--notify-cmd", notify_cmd]
         if codex_remote:
             argv += ["--codex-remote", codex_remote]
+        if grok_socket:
+            argv += ["--grok-socket", grok_socket]
         if antigravity_ls_address:
             argv += ["--antigravity-ls-address", antigravity_ls_address]
         if antigravity_rediscover is True:

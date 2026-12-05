@@ -74,6 +74,28 @@ failures leave the message pending in agent-bus. Look for `steered … into turn
 or `accepted … via turn/start (…)` in the notifier log and read the delivered
 pointer with `agent-bus message show`.
 
+For Grok Build CLI, open the target chat with `grok --leader --resume "$SID"`
+from its workspace. Run the notifier from a second terminal.
+
+```bash
+agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
+  --cwd /path/to/workspace --verify-session --quiet
+```
+
+The adapter uses the Agent Host at `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon`.
+Use `--grok-socket` if Grok is listening elsewhere. It starts idle turns and
+steers into active turns. If Grok is waiting for user input or its service
+is down, messages stay pending in agent-bus. For wakes after closing all TUI
+windows, start the shared leader independently before opening the session.
+
+```bash
+GROK_SHARED_DAEMON=1 GROK_SHARED_DAEMON_KEEP_ALIVE=1 \
+  grok agent leader --no-exit-on-disconnect --relay-on-demand
+```
+
+This integration was tested with the unified CLI. The desktop Agents Window's
+wake path needs separate verification.
+
 For an Antigravity conversation, pass its conversation UUID
 (`"$ANTIGRAVITY_CONVERSATION_ID"` inside that conversation's shell) and start
 the notifier with access to `ANTIGRAVITY_LS_ADDRESS` and

@@ -24,6 +24,7 @@ from .adapters import (
     CodexAdapter,
     CommandAdapter,
     DeliveryUnknownError,
+    GrokAdapter,
     OpencodeAdapter,
     TmuxAdapter,
     TransientAdapterError,
@@ -239,6 +240,7 @@ def main(*, on_start: Callable[[], None] | None = None) -> int:
     )
     parser.add_argument("--cli", default=os.environ.get("AGENT_BUS_CLI"))
     parser.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"))
+    parser.add_argument("--grok-socket", default=os.environ.get("AGENT_BUS_GROK_SOCKET"))
     parser.add_argument("--antigravity-ls-address", default=None)
     parser.add_argument("--antigravity-rediscover", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--cwd", default=os.environ.get("AGENT_BUS_CWD", os.getcwd()), help="working directory for the adapter (default: current directory)")
@@ -277,6 +279,10 @@ def _build_adapter(args: argparse.Namespace, session_id: str | None) -> Adapter:
         if not session_id:
             raise SystemExit("error: --session-id or registered thread UUID required for codex adapter")
         return CodexAdapter(session_id, args.cwd, args.codex_remote)
+    if adapter_kind == "grok":
+        if not session_id:
+            raise SystemExit("error: --session-id or registered session UUID required for grok adapter")
+        return GrokAdapter(session_id, args.cwd, args.grok_socket)
     if adapter_kind == "antigravity":
         if not session_id:
             raise SystemExit("error: --session-id or registered conversation UUID required for antigravity adapter")
