@@ -48,7 +48,9 @@ migrating a chat to a different App Server, pause its notifier with
 for active turns to finish.
 
 - CLI: close the original session, run `codex app-server daemon start`, then run
-  `codex resume --remote unix:// "$SID"`.
+  `codex resume --remote unix:// "$SID"` (shares the App Server and `codex`
+  notifier with ChatGPT Desktop for `$SID`; launching `codex` without
+  `--remote` uses a private server and does not share it).
 - ChatGPT Desktop on macOS: fully quit the app with Command-Q, then run this
   with a build that supports `CODEX_APP_SERVER_WS_URL`. Repeat it each time you
   launch the app after a full quit.
@@ -82,19 +84,19 @@ agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
   --cwd /path/to/workspace --verify-session --quiet
 ```
 
-The adapter uses the Agent Host at `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon`.
-Use `--grok-socket` if Grok is listening elsewhere. It starts idle turns and
-steers into active turns. If Grok is waiting for user input or its service
-is down, messages stay pending in agent-bus. For wakes after closing all TUI
-windows, start the shared leader independently before opening the session.
+The adapter defaults to `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` and
+resolves the session/daemon model via `ResolveModel`/`ListModels`. Use
+`--grok-socket` for another socket (for Grok Build Desktop `3.33.23` Molten
+Agents Window, point to `~/.grok/agent-host-daemon/daemon.sock` for a
+UI-opened session; never start a CLI leader on Desktop's socket). It starts
+idle turns and steers into active turns. If Grok is awaiting input or its
+service is down, messages stay pending in agent-bus. For CLI wakes after
+closing all TUI windows, start the leader independently without
+`--relay-on-demand` and attach `grok --leader` once to sign in:
 
 ```bash
-GROK_SHARED_DAEMON=1 GROK_SHARED_DAEMON_KEEP_ALIVE=1 \
-  grok agent leader --no-exit-on-disconnect --relay-on-demand
+grok agent leader --no-exit-on-disconnect
 ```
-
-This integration was tested with the unified CLI. The desktop Agents Window's
-wake path needs separate verification.
 
 For an Antigravity conversation, pass its conversation UUID
 (`"$ANTIGRAVITY_CONVERSATION_ID"` inside that conversation's shell) and start
@@ -109,8 +111,12 @@ agent-bus up --agent-id <id> --adapter antigravity \
 
 The notifier verifies the target conversation via
 `ConversationService/GetConversation` and delivers pointer prompts via
-`agentapi send-message` (waking idle conversations and injecting mid-turn into
-running ones). Unless `--antigravity-ls-address` is pinned (or
+`agentapi send-message` (or `agy agentapi send-message` /
+`ANTIGRAVITY_AGENTAPI_EXE` for `agy` CLI `1.5.24`; wakes idle conversations and
+injects mid-turn into running ones). Note that `agy` CLI runs a per-process
+embedded language server (`~/.gemini/antigravity-cli`, no `daemon/*.json`) so
+each `agy` CLI session needs its own notifier separate from Desktop and stops
+when `agy` exits. Unless `--antigravity-ls-address` is pinned (or
 `--no-antigravity-rediscover` is passed), `unreachable`/`401` failures
 best-effort rediscover the new port/CSRF from local
 `~/.gemini/antigravity/daemon/*.json` after verifying `--session-id` ownership;

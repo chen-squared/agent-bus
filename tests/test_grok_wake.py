@@ -40,7 +40,10 @@ def receipt(mode, turn_id):
 
 
 def test_idle_send_and_workspace_scope(adapter, monkeypatch, capsys):
-    rpc = Mock(side_effect=[INFO, session(adapter), receipt("QUEUE", NEW), session(adapter, "RUNNING", runningTurnId=NEW)])
+    rpc = Mock(side_effect=[
+        INFO, session(adapter, requestedModel={"modelId": "grok-4.7"}),
+        receipt("QUEUE", NEW), session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
     monkeypatch.setattr(adapter, "_rpc", rpc)
     adapter.inject(MESSAGE)
 
@@ -49,6 +52,7 @@ def test_idle_send_and_workspace_scope(adapter, monkeypatch, capsys):
     body = rpc.call_args_list[2].args[1]
     assert rpc.call_args_list[2].kwargs == {"write": True}
     assert body["sessionId"] == SESSION
+    assert body["requestedModel"] == {"modelId": "grok-4.7"}
     assert "/tmp/test-bus message show --agent-id demo --message-id message-1" in body["text"]
     assert "body stays in bus" not in body["text"]
     assert str(uuid.UUID(body["messageId"])) == body["messageId"]
@@ -95,7 +99,7 @@ def test_stale_steer_can_retry_only_after_cancelling_its_own_queued_turn(adapter
 
 def test_when_a_new_turn_races_with_idle_send_cancel_only_our_queued_turn(adapter, monkeypatch):
     rpc = Mock(side_effect=[
-        INFO, session(adapter), receipt("QUEUE", NEW),
+        INFO, session(adapter, requestedModel={"modelId": "grok-4.7"}), receipt("QUEUE", NEW),
         session(adapter, "RUNNING", runningTurnId=ACTIVE, queuedTurnIds=[NEW]), {"cancelled": True},
     ])
     monkeypatch.setattr(adapter, "_rpc", rpc)
@@ -138,3 +142,86 @@ def test_native_write_error_preserves_retry_safety(adapter, monkeypatch, exit_co
     assert argv[argv.index("--unix-socket") + 1] == str(adapter.socket)
     assert "--http2-prior-knowledge" in argv
     assert "test pointer" not in argv
+
+
+def test_session_model_id_resolves_to_requested_model(adapter, monkeypatch):
+    resolved = {"modelId": "grok-4.7", "parameters": [{"id": "fast", "value": "false"}]}
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, modelId="grok-4.7"),
+        {"requestedModel": resolved},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "ResolveModel", "SendMessage", "ListSessions"]
+    assert rpc.call_args_list[2].args[1] == {"modelId": "grok-4.7"}
+    assert rpc.call_args_list[3].args[1]["requestedModel"] == resolved
+    assert "modelId" not in rpc.call_args_list[3].args[1]
+
+
+@pytest.mark.parametrize("resolve_error", [
+    TransientAdapterError("Grok ResolveModel could not find the target on this Agent Host (not_found)"),
+    AdapterError("Grok ResolveModel refused the request (unimplemented)"),
+])
+def test_session_model_id_falls_back_when_resolve_unavailable(adapter, monkeypatch, resolve_error):
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, modelId="grok-4.7"),
+        resolve_error,
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert rpc.call_args_list[3].args[1]["modelId"] == "grok-4.7"
+    assert "requestedModel" not in rpc.call_args_list[3].args[1]
+
+
+def test_list_models_resolves_default_model_when_session_has_none(adapter, monkeypatch):
+    resolved = {"modelId": "grok-4.7", "parameters": [{"id": "context", "value": "256k"}]}
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        {"defaultModelId": "grok-4.7", "models": [{"modelId": "grok-4.6"}]},
+        {"requestedModel": resolved},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "ListModels", "ResolveModel", "SendMessage", "ListSessions"]
+    assert rpc.call_args_list[3].args[1] == {"modelId": "grok-4.7"}
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == resolved
+
+
+def test_list_models_unimplemented_sends_without_model_fields(adapter, monkeypatch):
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        AdapterError("Grok ListModels refused the request (unimplemented)"),
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    body = rpc.call_args_list[3].args[1]
+    assert "requestedModel" not in body
+    assert "modelId" not in body
+
+
+def test_list_models_unauthenticated_aborts_before_send_message(adapter, monkeypatch):
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        AdapterError("Grok ListModels refused the request (unauthenticated)"),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    with pytest.raises(AdapterError, match="unauthenticated"):
+        adapter.inject(MESSAGE)
+    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "ListModels"]

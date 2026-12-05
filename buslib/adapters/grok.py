@@ -87,7 +87,7 @@ class GrokAdapter:
             return data
         code = data.get("code") if isinstance(data, dict) else None
         if code == "not_found":
-            raise TransientAdapterError(f"Grok {method} could not find the session on this Agent Host")
+            raise TransientAdapterError(f"Grok {method} could not find the target on this Agent Host (not_found)")
         if isinstance(code, str) and (code == "failed_precondition" or code in _REJECTIONS):
             raise AdapterError(f"Grok {method} refused the request ({code})")
         error = DeliveryUnknownError if write else TransientAdapterError
@@ -136,6 +136,45 @@ class GrokAdapter:
             raise DeliveryUnknownError(f"Grok queued turn {turn_id}; cancellation returned an unexpected response")
         return "accepted after turn changed"
 
+    def _resolve_model(self, model_id: str, host: tuple[int, int]) -> dict[str, Any]:
+        try:
+            resolved = self._rpc("ResolveModel", {"modelId": model_id}, host)
+        except TransientAdapterError as exc:
+            if "not_found" in str(exc):
+                return {"modelId": model_id}
+            raise
+        except AdapterError as exc:
+            if "(unimplemented)" in str(exc):
+                return {"modelId": model_id}
+            raise
+        requested = resolved.get("requestedModel")
+        if isinstance(requested, dict) and isinstance(requested.get("modelId"), str) and requested["modelId"]:
+            return {"requestedModel": requested}
+        return {"modelId": model_id}
+
+    def _send_model_fields(self, session: dict[str, Any], host: tuple[int, int]) -> dict[str, Any]:
+        requested = session.get("requestedModel")
+        if isinstance(requested, dict) and isinstance(requested.get("modelId"), str) and requested["modelId"]:
+            return {"requestedModel": requested}
+        session_model = session.get("modelId")
+        if isinstance(session_model, str) and session_model.strip():
+            return self._resolve_model(session_model.strip(), host)
+        try:
+            listed = self._rpc("ListModels", {}, host)
+        except AdapterError as exc:
+            if "(unimplemented)" in str(exc):
+                return {}
+            raise
+        default_model = listed.get("defaultModelId")
+        if isinstance(default_model, str) and default_model.strip():
+            return self._resolve_model(default_model.strip(), host)
+        models = listed.get("models")
+        if isinstance(models, list):
+            for entry in models:
+                if isinstance(entry, dict) and isinstance(entry.get("modelId"), str) and entry["modelId"].strip():
+                    return self._resolve_model(entry["modelId"].strip(), host)
+        return {}
+
     def inject(self, message: dict[str, Any]) -> None:
         host = self._checked_host()
         session = self._session(host)
@@ -163,7 +202,7 @@ class GrokAdapter:
                 "userContext": {"userMessage": user_message},
             }}}
         else:
-            fields = user_message
+            fields = {**user_message, **self._send_model_fields(session, host)}
         response = self._rpc(method, {"sessionId": self.session_id, **fields}, host, write=True)
         turn_id = response.get("turnId")
         delivery = response.get("deliveredAs")

@@ -109,7 +109,11 @@ host.
 
 - **Codex CLI.** After the original interactive session finishes its turn, close
   it, run `codex app-server daemon start`, then reopen the same chat with
-  `codex resume --remote unix:// "$SID"`.
+  `codex resume --remote unix:// "$SID"`. Verified on standalone CLI `0.166.0`
+  and bundled CLI `0.171.0-alpha.13.2`: CLI (`--remote unix://`) and ChatGPT
+  Desktop share the same local App Server and can share the same `codex`
+  notifier for a given thread UUID `$SID` (a standalone `codex` session started
+  without `--remote` runs a private server and does not share it).
 - **ChatGPT Desktop on macOS.** After active turns finish, fully quit with
   Command-Q and run this from a terminal:
 
@@ -141,12 +145,13 @@ The notifier sends a compact pointer (for `agent-bus message show`, or `group me
 `steered … into turn …` or `accepted … via turn/start (…)` with the turn ID.
 Both routes deliver directly to the App Server without writing a Codex queue item.
 
-### Grok Build CLI wake
+### Grok Build CLI and Desktop wake
 
 The `grok` adapter uses Grok Build's local Agent Host. It was verified with
-the unified Grok Build CLI `2.0.13` and requires `curl` with HTTP/2 support.
-From the session's workspace, open the target chat in shared daemon mode.
-If another CLI instance already owns it, close that instance first.
+unified Grok Build CLI `2.0.13` and Grok Build Desktop `3.33.23` (Molten Agents
+Window) and requires `curl` with HTTP/2 support. From the session's workspace,
+open the target chat in shared daemon mode. If another CLI instance already owns
+it, close that instance first.
 
 ```bash
 grok --leader --resume "$SID"
@@ -160,8 +165,12 @@ agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
 ```
 
 This starts the regular agent-bus notifier. Grok's Agent Host handles incoming
-pointers without a shell watcher or hooks in the conversation. Use `--grok-socket`
-or `AGENT_BUS_GROK_SOCKET` to select another local Unix socket owned by your user.
+pointers without a shell watcher or hooks in the conversation. Idle
+`SendMessage` wakes preserve `session.requestedModel` or resolve
+`session.modelId` / the daemon's `ListModels` default via `ResolveModel` (falling
+back cleanly if `ListModels` is unimplemented on local-admission hosts) so turns
+do not fall back to an unavailable default model. Use `--grok-socket` or
+`AGENT_BUS_GROK_SOCKET` to select another local Unix socket owned by your user.
 The default is `leader.sock.daemon` under `${GROK_HOME:-$HOME/.grok}`. With a custom
 Grok `--leader-socket`, pass that path with `.daemon` appended. Check it with
 `grok agent-host status --socket /path/to/leader.sock.daemon`.
@@ -176,25 +185,43 @@ the agent handled the message.
 To receive wakes after closing all Grok terminal windows, start the shared
 leader independently before opening the session. If an automatically started
 leader is still listening, close its windows and wait for it to exit first.
-Run this command under your service manager or in a dedicated terminal.
+Run this command under your service manager or in a dedicated terminal (omit
+`--relay-on-demand`):
 
 ```bash
-GROK_SHARED_DAEMON=1 GROK_SHARED_DAEMON_KEEP_ALIVE=1 \
-  grok agent leader --no-exit-on-disconnect --relay-on-demand
+grok agent leader --no-exit-on-disconnect
 ```
 
-Use the same Grok profile and leader socket when opening the TUI and when
-binding the notifier. The TUI can attach and close while the independently
-started service keeps delivering messages to the saved session. Start a new
+A freshly started standalone leader does **not** authenticate its
+`leader.sock.daemon` on its own (`UpdateDaemonAuth`): attach an interactive
+`grok --leader` TUI at least once (and confirm workspace trust) to sign in. Once
+signed in, the `--no-exit-on-disconnect` leader retains credentials and keeps
+delivering wakes after all TUI windows close. Use the same Grok profile and
+leader socket when opening the TUI and when binding the notifier. Start a new
 session with `grok --leader --session-id "$SID"` and send its first prompt
 before binding it.
 
-The unified CLI can read `.cursor/hooks.json`. In `2.0.13`, it skips the flat
-Cursor `postToolUse` entries used by the legacy adapter. The Grok Build desktop
-Agents Window still documents its Cursor hooks. Its background Shell wake and
-compatibility with this adapter are unverified.
-See the [Terminal UI hook contract](https://docs.grok.com/build/features/hooks)
-and the [Agents Window hook contract](https://docs.grok.com/build/agents-window/hooks).
+For **Grok Build Desktop** (Molten Agents Window, verified on `3.33.23`), Desktop
+launches and signs in its own detached Agent Host daemon at
+`~/.grok/agent-host-daemon/daemon.sock`. Bind a session opened in the Desktop UI
+with:
+
+```bash
+agent-bus up --agent-id dev-grok-desktop --adapter grok \
+  --grok-socket ~/.grok/agent-host-daemon/daemon.sock \
+  --session-id "$SID" --cwd /path/to/workspace --verify-session --quiet
+```
+
+Never start a CLI leader on `~/.grok/agent-host-daemon/daemon.sock` (Desktop
+rejects foreign daemons with `ForeignDaemonError`). Sessions created headlessly
+via `CreateSession` without an open Desktop UI window pushing permissions
+default to read-only sandbox permissions (prefer sessions opened in the Desktop
+UI so Shell execution is permitted). Molten still executes `.cursor/hooks.json`
+`postToolUse` hooks during built-in tool calls, though native Agent Host wakes
+require no hooks or shell watcher. On CLI `2.0.13`, `.cursor/hooks.json` skips
+the flat `postToolUse` entries used by the legacy adapter. See the
+[Terminal UI hook contract](https://docs.grok.com/build/features/hooks) and the
+[Agents Window hook contract](https://docs.grok.com/build/agents-window/hooks).
 
 ### Antigravity wake
 
@@ -217,7 +244,23 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
 - `ANTIGRAVITY_CSRF_TOKEN` must be present in the environment. It is never
   written to CLI argv, PID files, or logs.
 - `--cli /path/to/agentapi` overrides CLI autodetection (`agentapi` on `PATH`,
-  `~/.gemini/antigravity/bin/agentapi`, or `ANTIGRAVITY_AGENTAPI_EXE`).
+  `$ANTIGRAVITY_APP_DATA_DIR/bin/agentapi`, `ANTIGRAVITY_AGENTAPI_EXE`,
+  `~/.gemini/antigravity/bin/agentapi`, Antigravity Desktop's
+  `language_server`, or `agy` on `PATH` / `~/.local/bin/agy`, which runs as
+  `agy agentapi`).
+- **Antigravity CLI (`agy`) vs Desktop** (verified on `agy` `1.5.24`): inside an
+  interactive `agy` session, the shell exports `ANTIGRAVITY_LS_ADDRESS`,
+  `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`,
+  `ANTIGRAVITY_APP_DATA_DIR` (`~/.gemini/antigravity-cli`), and
+  `ANTIGRAVITY_AGENTAPI_EXE` (`/path/to/agy`), and supports both
+  `ConversationService/GetConversation` and `agy agentapi send-message` (idle
+  wake and mid-turn injection). CLI and Desktop share the `antigravity` adapter
+  but **cannot** share a running daemon or notifier: Desktop
+  (`~/.gemini/antigravity/`) runs a persistent hub that writes `daemon/*.json`,
+  whereas `agy` CLI runs a per-process embedded language server on a random
+  loopback port without `daemon/*.json`. Closing `agy` stops its server (wakes
+  defer cleanly as `queued` without cross-delivering to Desktop; rebind with
+  `up ... --force` after reopening).
 - Before sending, the adapter checks target existence and `runState` via
   `ConversationService/GetConversation` (falling back to
   `agentapi get-conversation-metadata`) so deleted conversations fail loudly

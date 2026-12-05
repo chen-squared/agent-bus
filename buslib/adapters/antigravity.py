@@ -80,6 +80,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_AGENTAPI_SUBCOMMAND_EXES = {"language_server", "language_server.exe", "agy", "agy.exe"}
+
+
 def resolve_antigravity_cli(cli_path: str | None = None) -> list[str] | None:
     if cli_path:
         resolved = shutil.which(cli_path)
@@ -90,7 +93,7 @@ def resolve_antigravity_cli(cli_path: str | None = None) -> list[str] | None:
         if resolved is None:
             return None
         abs_path = os.path.abspath(resolved)
-        if Path(abs_path).name == "language_server":
+        if Path(abs_path).name.lower() in _AGENTAPI_SUBCOMMAND_EXES:
             return [abs_path, "agentapi"]
         return [abs_path]
 
@@ -99,18 +102,28 @@ def resolve_antigravity_cli(cli_path: str | None = None) -> list[str] | None:
         return [os.path.abspath(found)]
 
     app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
-    candidates: list[Path] = []
     if app_data:
-        candidates.append(Path(app_data).expanduser() / "bin" / "agentapi")
-    candidates.append(Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi")
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return [str(cand.resolve())]
+        app_agentapi = Path(app_data).expanduser() / "bin" / "agentapi"
+        if app_agentapi.is_file() and os.access(app_agentapi, os.X_OK):
+            return [str(app_agentapi.resolve())]
 
-    ls_candidates: list[Path] = []
     if exe := os.environ.get("ANTIGRAVITY_AGENTAPI_EXE"):
-        ls_candidates.append(Path(exe).expanduser())
-    ls_candidates.append(Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server"))
+        exe_which = shutil.which(exe)
+        cand = Path(exe_which) if exe_which else Path(exe).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            resolved_exe = str(cand.resolve())
+            if cand.name.lower() in {"agentapi", "agentapi.exe"}:
+                return [resolved_exe]
+            return [resolved_exe, "agentapi"]
+
+    home_agentapi = Path.home() / ".gemini" / "antigravity" / "bin" / "agentapi"
+    if home_agentapi.is_file() and os.access(home_agentapi, os.X_OK):
+        return [str(home_agentapi.resolve())]
+
+    ls_candidates: list[Path] = [Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server")]
+    if agy_which := shutil.which("agy"):
+        ls_candidates.append(Path(agy_which))
+    ls_candidates.append(Path.home() / ".local" / "bin" / "agy")
     for cand in ls_candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return [str(cand.resolve()), "agentapi"]

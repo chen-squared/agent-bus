@@ -23,6 +23,7 @@ from buslib.adapters.antigravity import (
     discover_antigravity_daemon,
     env_antigravity_rediscover,
     normalize_ls_address,
+    resolve_antigravity_cli,
     resolve_antigravity_rediscover,
     resolve_daemon_dir,
 )
@@ -1041,7 +1042,74 @@ def probe_rediscover_e2e(root: Path) -> None:
         srv_other.__exit__(None, None, None)
 
 
+def probe_resolve_cli() -> None:
+    with tempfile.TemporaryDirectory(prefix="bus-agy-resolve-") as tmpdir:
+        tmp = Path(tmpdir).resolve()
+        fake_home = tmp / "home"
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir(parents=True)
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        agy_bin = bin_dir / "agy"
+        agy_bin.write_text("#!/bin/sh\nexit 0\n")
+        agy_bin.chmod(0o755)
+        local_agy = local_bin / "agy"
+        local_agy.write_text("#!/bin/sh\nexit 0\n")
+        local_agy.chmod(0o755)
+        agentapi_bin = bin_dir / "agentapi"
+        agentapi_bin.write_text("#!/bin/sh\nexit 0\n")
+        agentapi_bin.chmod(0o755)
+
+        assert resolve_antigravity_cli(str(agy_bin)) == [str(agy_bin), "agentapi"]
+        assert resolve_antigravity_cli(str(agentapi_bin)) == [str(agentapi_bin)]
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_AGENTAPI_EXE"}
+        }
+        with patch.dict(os.environ, {**base_env, "PATH": str(bin_dir), "HOME": str(fake_home)}, clear=True):
+            assert resolve_antigravity_cli("agy") == [str(agy_bin), "agentapi"]
+            # `agentapi` on PATH keeps priority over `agy`.
+            assert resolve_antigravity_cli() == [str(agentapi_bin)]
+
+        empty_bin = tmp / "empty_bin"
+        empty_bin.mkdir()
+        path_only = {**base_env, "PATH": str(bin_dir), "HOME": str(tmp / "nohome")}
+        agentapi_bin.unlink()
+        app_ls = Path("/Applications/Antigravity.app/Contents/Resources/bin/language_server")
+        real_is_file = Path.is_file
+
+        def _hide_app_ls(self: Path) -> bool:
+            return False if self == app_ls else real_is_file(self)
+
+        with patch.object(Path, "is_file", _hide_app_ls):
+            with patch.dict(os.environ, path_only, clear=True):
+                assert resolve_antigravity_cli() == [str(agy_bin), "agentapi"]
+            with patch.dict(os.environ, {**base_env, "PATH": str(empty_bin), "HOME": str(fake_home)}, clear=True):
+                assert resolve_antigravity_cli() == [str(local_agy), "agentapi"]
+
+            # Explicit host-injected ANTIGRAVITY_AGENTAPI_EXE wins over Desktop's ~/.gemini/antigravity/bin/agentapi.
+            desktop_agentapi_dir = fake_home / ".gemini" / "antigravity" / "bin"
+            desktop_agentapi_dir.mkdir(parents=True)
+            desktop_agentapi = desktop_agentapi_dir / "agentapi"
+            desktop_agentapi.write_text("#!/bin/sh\nexit 0\n")
+            desktop_agentapi.chmod(0o755)
+            with patch.dict(
+                os.environ,
+                {
+                    **base_env,
+                    "PATH": str(empty_bin),
+                    "HOME": str(fake_home),
+                    "ANTIGRAVITY_AGENTAPI_EXE": str(agy_bin),
+                },
+                clear=True,
+            ):
+                assert resolve_antigravity_cli() == [str(agy_bin), "agentapi"]
+
+
 if __name__ == "__main__":
+    probe_resolve_cli()
     with FakeConversationServer() as srv:
         probe_adapter_unit(srv)
         with tempfile.TemporaryDirectory(prefix="bus-antigravity-") as tmp:

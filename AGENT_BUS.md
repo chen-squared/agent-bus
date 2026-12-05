@@ -262,9 +262,9 @@ agent-bus up --agent-id <id> --adapter <opencode|codex|grok|antigravity|tmux|com
 Adapters:
 
 - `opencode`: uses `opencode api session.prompt` (reference implementation).
-- `codex`: starts an idle turn or steers the active turn through the shared App Server. It resumes an unloaded thread and rechecks its state before delivery. See [Codex wake](README.md#codex-wake) for setup.
-- `grok`: binds a Grok Build CLI session UUID and workspace to a local Agent Host socket. Starts idle turns and steers into the active turn. See [Grok Build CLI wake](README.md#grok-build-cli-wake) for setup.
-- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (hot-switches port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
+- `codex`: starts an idle turn or steers the active turn through the shared App Server (shared between Codex CLI `--remote unix://` and ChatGPT Desktop). It resumes an unloaded thread and rechecks its state before delivery. See [Codex wake](README.md#codex-wake) for setup.
+- `grok`: binds a Grok Build CLI (`leader.sock.daemon`) or Desktop Molten (`~/.grok/agent-host-daemon/daemon.sock`) session UUID and workspace to a local Agent Host socket, resolving `requestedModel` via `ListModels`/`ResolveModel`. Starts idle turns and steers into the active turn. See [Grok Build CLI and Desktop wake](README.md#grok-build-cli-and-desktop-wake) for setup.
+- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (supporting Desktop `agentapi` / `language_server` and per-process `agy agentapi` CLI; hot-switches Desktop port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
 - `command`: runs `AGENT_NOTIFY_CMD` / `--notify-cmd`, subject to quoting needs. Preferred generic path; let the agent monitor an inbox file or hook.
 - `tmux`: uses tmux send-keys; checks idle before injecting (final fallback only; less reliable because terminal injection can race typing).
 
