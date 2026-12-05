@@ -85,7 +85,14 @@ class GrokAdapter:
             data = None
         if status == b"200" and isinstance(data, dict):
             return data
-        code = data.get("code") if isinstance(data, dict) else None
+        failure = data if isinstance(data, dict) else {}
+        code = failure.get("code")
+        # A standalone leader can already serve sessions while waiting for sign-in.
+        if not write and method in {"ListModels", "ResolveModel"} and (
+            code == "unauthenticated"
+            or (code == "failed_precondition" and failure.get("message") == "listing models needs an access token")
+        ):
+            raise TransientAdapterError(f"Grok Agent Host requires sign-in before {method}")
         if code == "not_found":
             raise TransientAdapterError(f"Grok {method} could not find the target on this Agent Host (not_found)")
         if isinstance(code, str) and (code == "failed_precondition" or code in _REJECTIONS):

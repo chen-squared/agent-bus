@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import uuid
 from unittest.mock import Mock
@@ -37,6 +38,10 @@ def session(adapter, status="IDLE", **fields):
 
 def receipt(mode, turn_id):
     return {"turnId": turn_id, "deliveredAs": "AGENT_HOST_SEND_DELIVERY_" + mode}
+
+
+def connect_response(data, status=200):
+    return subprocess.CompletedProcess([], 0, stdout=f"{json.dumps(data)}\n{status}".encode())
 
 
 def test_idle_send_and_workspace_scope(adapter, monkeypatch, capsys):
@@ -130,6 +135,7 @@ def test_no_resend_when_fallback_cancellation_is_uncertain(adapter, monkeypatch)
     (28, b"\n000", DeliveryUnknownError),
     (0, b"invalid\n200", DeliveryUnknownError),
     (0, b'{"code":"permission_denied"}\n403', AdapterError),
+    (0, b'{"code":"unauthenticated"}\n401', AdapterError),
 ])
 def test_native_write_error_preserves_retry_safety(adapter, monkeypatch, exit_code, body, error):
     run = Mock(return_value=subprocess.CompletedProcess([], exit_code, stdout=body))
@@ -215,13 +221,38 @@ def test_list_models_unimplemented_sends_without_model_fields(adapter, monkeypat
     assert "modelId" not in body
 
 
-def test_list_models_unauthenticated_aborts_before_send_message(adapter, monkeypatch):
-    rpc = Mock(side_effect=[
-        INFO,
-        session(adapter),
-        AdapterError("Grok ListModels refused the request (unauthenticated)"),
+@pytest.mark.parametrize(("model_fields", "lookups", "auth_error", "status"), [
+    ({}, ["ListModels", "ResolveModel"],
+     {"code": "failed_precondition", "message": "listing models needs an access token"}, 400),
+    ({"modelId": "grok-4.7"}, ["ResolveModel"],
+     {"code": "failed_precondition", "message": "listing models needs an access token"}, 400),
+    ({}, ["ListModels", "ResolveModel"], {"code": "unauthenticated"}, 401),
+])
+def test_model_lookup_defers_until_sign_in_then_sends_once(adapter, monkeypatch, model_fields, lookups, auth_error, status):
+    target = session(adapter, **model_fields)
+    resolved = {"requestedModel": {"modelId": "grok-4.7"}}
+    models = {"defaultModelId": "grok-4.7"}
+    run = Mock(side_effect=[
+        connect_response(INFO), connect_response(target), connect_response(auth_error, status),
+        connect_response(INFO), connect_response(target),
+        *(connect_response(models) for method in lookups if method == "ListModels"),
+        connect_response(resolved), connect_response(receipt("QUEUE", NEW)),
+        connect_response(session(adapter, "RUNNING", runningTurnId=NEW)),
     ])
-    monkeypatch.setattr(adapter, "_rpc", rpc)
-    with pytest.raises(AdapterError, match="unauthenticated"):
+    monkeypatch.setattr("buslib.adapters.grok.subprocess.run", run)
+
+    with pytest.raises(TransientAdapterError, match="sign-in"):
         adapter.inject(MESSAGE)
-    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "ListModels"]
+    adapter.inject(MESSAGE)
+    assert [call.args[0][-1].rsplit("/", 1)[-1] for call in run.call_args_list] == [
+        "GetDaemonInfo", "ListSessions", lookups[0],
+        "GetDaemonInfo", "ListSessions", *lookups, "SendMessage", "ListSessions",
+    ]
+
+
+def test_unrelated_model_lookup_precondition_is_permanent(adapter, monkeypatch):
+    run = Mock(return_value=connect_response({"code": "failed_precondition", "message": "model catalog disabled"}, 400))
+    monkeypatch.setattr("buslib.adapters.grok.subprocess.run", run)
+    with pytest.raises(AdapterError, match="failed_precondition") as raised:
+        adapter._rpc("ListModels", {}, HOST)
+    assert type(raised.value) is AdapterError

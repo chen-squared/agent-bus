@@ -13,7 +13,9 @@ You are one participant. Use your own `agent_id`, tier, endpoint, and token.
 - Discover endpoint:
   - OpenCode: use your session id from `opencode session list`; `OPENCODE_SESSION_ID` is the likely source.
   - Codex: use the target thread UUID. In that thread's shell it is available as `CODEX_THREAD_ID`.
-  - Grok Build CLI: use the target session UUID from `grok sessions list` or the resume command Grok prints for the session.
+  - For Grok Build CLI, use the session UUID from `grok sessions list` or the
+    resume command Grok prints. For Desktop, look up the UUID on its
+    [Agent Host socket](#grok-build-cli-and-desktop-wake).
   - Antigravity: use the target conversation UUID. In that conversation's shell it is available as `ANTIGRAVITY_CONVERSATION_ID`.
   - tmux: use `tmux ls` (e.g. `1:0.0`).
   - command adapter: configure `AGENT_NOTIFY_CMD`.
@@ -110,10 +112,10 @@ host.
 - **Codex CLI.** After the original interactive session finishes its turn, close
   it, run `codex app-server daemon start`, then reopen the same chat with
   `codex resume --remote unix:// "$SID"`. Verified on standalone CLI `0.166.0`
-  and bundled CLI `0.171.0-alpha.13.2`: CLI (`--remote unix://`) and ChatGPT
-  Desktop share the same local App Server and can share the same `codex`
-  notifier for a given thread UUID `$SID` (a standalone `codex` session started
-  without `--remote` runs a private server and does not share it).
+  and bundled CLI `0.171.0-alpha.13.2`. CLI and ChatGPT Desktop can share
+  one `codex` notifier when both use the same App Server and thread UUID.
+  An interactive CLI can also reuse an already running default daemon when its
+  launch options are compatible. `--remote unix://` selects that daemon explicitly.
 - **ChatGPT Desktop on macOS.** After active turns finish, fully quit with
   Command-Q and run this from a terminal:
 
@@ -196,20 +198,35 @@ A freshly started standalone leader does **not** authenticate its
 `leader.sock.daemon` on its own (`UpdateDaemonAuth`): attach an interactive
 `grok --leader` TUI at least once (and confirm workspace trust) to sign in. Once
 signed in, the `--no-exit-on-disconnect` leader retains credentials and keeps
-delivering wakes after all TUI windows close. Use the same Grok profile and
-leader socket when opening the TUI and when binding the notifier. Start a new
-session with `grok --leader --session-id "$SID"` and send its first prompt
-before binding it.
+delivering wakes after all TUI windows close. An idle wake that needs model
+lookup stays pending in agent-bus while the daemon waits for sign-in. Use the
+same Grok profile and leader socket when opening the TUI and when binding the
+notifier. Start a new session with `grok --leader --session-id "$SID"` and send
+its first prompt before binding it.
 
 For **Grok Build Desktop** (Molten Agents Window, verified on `3.33.23`), Desktop
 launches and signs in its own detached Agent Host daemon at
-`~/.grok/agent-host-daemon/daemon.sock`. Bind a session opened in the Desktop UI
-with:
+`~/.grok/agent-host-daemon/daemon.sock`. Open the target chat in the Desktop UI.
+In a terminal in the chat's workspace, list the session UUIDs and titles on the
+Desktop socket. This command uses `jq`.
+
+```bash
+GROK_DESKTOP_SOCKET="$HOME/.grok/agent-host-daemon/daemon.sock"
+curl --disable --silent --show-error --fail --noproxy '*' \
+  --http2-prior-knowledge --unix-socket "$GROK_DESKTOP_SOCKET" \
+  --header 'Content-Type: application/json' --header 'Connect-Protocol-Version: 1' \
+  --data-binary "$(jq -cn --arg cwd "$(pwd -P)" \
+    '{workspacePathsFilter: [$cwd], matchAnyWorkspaceRoot: true, includeChildren: true}')" \
+  http://localhost/agent.v1.AgentHostService/ListSessions |
+  jq -r '.sessions[] | [.sessionId, (.title // "")] | @tsv'
+```
+
+Set `SID` to the UUID for the target chat and bind the notifier from that workspace.
 
 ```bash
 agent-bus up --agent-id dev-grok-desktop --adapter grok \
-  --grok-socket ~/.grok/agent-host-daemon/daemon.sock \
-  --session-id "$SID" --cwd /path/to/workspace --verify-session --quiet
+  --grok-socket "$GROK_DESKTOP_SOCKET" \
+  --session-id "$SID" --cwd "$(pwd -P)" --verify-session --quiet
 ```
 
 Never start a CLI leader on `~/.grok/agent-host-daemon/daemon.sock` (Desktop

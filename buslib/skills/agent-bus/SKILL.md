@@ -48,9 +48,10 @@ migrating a chat to a different App Server, pause its notifier with
 for active turns to finish.
 
 - CLI: close the original session, run `codex app-server daemon start`, then run
-  `codex resume --remote unix:// "$SID"` (shares the App Server and `codex`
-  notifier with ChatGPT Desktop for `$SID`; launching `codex` without
-  `--remote` uses a private server and does not share it).
+  `codex resume --remote unix:// "$SID"` to explicitly select the daemon. When
+  both clients use the same App Server and thread UUID, they share one `codex`
+  notifier. An interactive CLI can also reuse a running default daemon when its
+  launch options are compatible.
 - ChatGPT Desktop on macOS: fully quit the app with Command-Q, then run this
   with a build that supports `CODEX_APP_SERVER_WS_URL`. Repeat it each time you
   launch the app after a full quit.
@@ -85,14 +86,16 @@ agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
 ```
 
 The adapter defaults to `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` and
-resolves the session/daemon model via `ResolveModel`/`ListModels`. Use
-`--grok-socket` for another socket (for Grok Build Desktop `3.33.23` Molten
-Agents Window, point to `~/.grok/agent-host-daemon/daemon.sock` for a
-UI-opened session; never start a CLI leader on Desktop's socket). It starts
-idle turns and steers into active turns. If Grok is awaiting input or its
-service is down, messages stay pending in agent-bus. For CLI wakes after
-closing all TUI windows, start the leader independently without
-`--relay-on-demand` and attach `grok --leader` once to sign in:
+resolves the session/daemon model via `ResolveModel`/`ListModels`. For a session
+opened in Grok Build Desktop `3.33.23` Molten Agents Window, use `--grok-socket`
+with `~/.grok/agent-host-daemon/daemon.sock`. Get `SID` from the workspace-scoped
+`ListSessions` query in the project README. Keep the CLI leader on its own socket.
+
+The adapter starts idle turns and steers into active turns. Messages stay
+pending in agent-bus while Grok awaits user input, the service is down, or a
+model lookup needs sign-in. For CLI wakes after closing all TUI windows, start
+the leader independently without `--relay-on-demand` and attach `grok --leader`
+once to sign in:
 
 ```bash
 grok agent leader --no-exit-on-disconnect
