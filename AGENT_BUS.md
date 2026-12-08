@@ -59,10 +59,13 @@ State resolution:
   `agent-bus-notifier` console scripts; `bus.py`/`bus_agent.py`/`bus_daemon.py`
   remain thin compatibility shims.
 - Agent skill: `buslib/skills/agent-bus/SKILL.md`, included as package data.
-  `agent-bus skill install` copies it to `~/.claude/skills/agent-bus` (or
-  `--dir`/`AGENT_BUS_SKILL_DIR`) and writes a `run` launcher pinned to the
-  installing Python. The skill replaces byobu-communicate/byobu-send and
-  explicitly forbids tmux `send-keys` message injection.
+  `agent-bus skill install` copies it into the harness skills directory
+  (`--harness claude|cursor|grok|codex`, `--dir`, `AGENT_BUS_SKILL_DIR`, or
+  auto-detected `~/.claude/skills` / `~/.cursor/skills`) and writes a `run`
+  launcher pinned to the installing Python. It refuses to install into
+  platform-managed `~/.cursor/skills-cursor` without `--force`. The skill
+  replaces byobu-communicate/byobu-send and explicitly forbids tmux `send-keys`
+  message injection.
 - State: `AGENT_BUS_HOME` (or the source checkout / platform data dir above).
   It contains `bus.db`, `tokens/<agent>.token` (0600), `blobs/`, `run/`, and
   `logs/`.
@@ -113,6 +116,11 @@ Behavior changes over the v0 above; `probe_security.py` pins each one.
   the same thread no longer satisfies the wait.
 - Notifier heartbeats no longer rewrite `current_session_id` with the startup
   session every 5 s; only an explicit `--session-id` rebinds.
+- Session binding uniqueness: two active/registered agents of session-scoped
+  types (`opencode`, `codex`, `grok`, `antigravity`) cannot bind the same
+  `current_session_id` simultaneously (`register`, `heartbeat`, `up`, and the
+  notifier's exclusive session `flock` enforce this; `agent-bus down` marks the
+  agent `stopped` and releases the session for handoff).
 - opencode CLI path is resolved by globbing the newest
   `~/Library/Application Support/ai.opencode.desktop/cli/*/opencode-cli`
   (env `AGENT_BUS_CLI` still wins); the pinned 2.0.29 path is gone.

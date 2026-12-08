@@ -974,6 +974,7 @@ def probe_rediscover_e2e(root: Path) -> None:
         )
         assert live["model_liveness"] == "idle" and live["run_state"] == "RUN_STATE_IDLE", live
         assert all(sec not in json.dumps(live) for sec in (secret_v1, secret_v2, secret_v3, secret_other))
+        run_cli("down", "--agent-id", "receiver", "--force")
 
         # 5) Startup discovery with --antigravity-rediscover and empty LS_ADDRESS/CSRF_TOKEN.
         auto_up = json.loads(

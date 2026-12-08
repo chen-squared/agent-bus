@@ -4,6 +4,7 @@ description: Use the agent-bus CLI or Bus Python API to talk to other AI agent s
 allowed-tools:
   - Bash(agent-bus *)
   - Bash(~/.claude/skills/agent-bus/run *)
+  - Bash(~/.cursor/skills/agent-bus/run *)
   - Bash(python3 -m buslib.cli *)
 ---
 
@@ -20,17 +21,21 @@ the recipient's notifier delivers it, and it records ack/answer state.
 ## Find the CLI
 
 ```bash
-AB="${AGENT_BUS_CLI:-$HOME/.claude/skills/agent-bus/run}"
-[ -x "$AB" ] || AB="$(command -v agent-bus || true)"
+for cand in "$AGENT_BUS_CLI" "$HOME/.cursor/skills/agent-bus/run" "$HOME/.claude/skills/agent-bus/run"; do
+  [ -n "$cand" ] && [ -x "$cand" ] && AB="$cand" && break
+done
+[ -n "$AB" ] || AB="$(command -v agent-bus || true)"
 "$AB" --version
 ```
 
-If both are empty, the package is not installed. Install it in the agent's venv
-(`pip install agent-bus`) and run `"$AB" skill install`.
+If empty, the package is not installed. Install it in the agent's venv
+(`pip install agent-bus`) and run `"$AB" skill install` (add `--harness grok`
+or `--harness cursor` for `~/.cursor/skills/agent-bus`; never install into
+platform-managed `~/.cursor/skills-cursor`).
 
-The installed launcher `~/.claude/skills/agent-bus/run` calls the Python
-interpreter that installed the package, so it works even when the venv is not
-on PATH. Examples below use `agent-bus`; substitute `"$AB"` if needed.
+The installed `run` launcher calls the Python interpreter that installed the
+package, so it works even when the venv is not on PATH. Examples below use
+`agent-bus`; substitute `"$AB"` if needed.
 
 ## Start or attach (once per agent)
 
@@ -77,25 +82,34 @@ failures leave the message pending in agent-bus. Look for `steered … into turn
 or `accepted … via turn/start (…)` in the notifier log and read the delivered
 pointer with `agent-bus message show`.
 
-For Grok Build CLI, open the target chat with `grok --leader --resume "$SID"`
-from its workspace. Run the notifier from a second terminal.
+For Grok Build CLI (`2.0.13` / `2.0.15`), open the target chat with
+`grok --leader --resume "$SID"` from its workspace. Run the notifier from a
+second terminal.
 
 ```bash
 agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
   --cwd /path/to/workspace --verify-session --quiet
 ```
 
-The adapter defaults to `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` and
-resolves the session/daemon model via `ResolveModel`/`ListModels`. For a session
-opened in Grok Build Desktop `3.33.23` Molten Agents Window, use `--grok-socket`
-with `~/.grok/agent-host-daemon/daemon.sock`. Get `SID` from the workspace-scoped
-`ListSessions` query in the project README. Keep the CLI leader on its own socket.
+Socket resolution honors `--grok-socket` / `AGENT_BUS_GROK_SOCKET`, then
+`GROK_AGENT_HOST_SOCKET`, and otherwise auto-discovers a live user-owned socket
+via `connect()` across `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon`
+(`--leader --leader-socket ~/.grok/leader.sock`), `agent-host/daemon.sock`
+(`--leader` default), `grok agent-host status`, and `agent-host/daemon-<PID>.sock`
+(default `agent` mode), resolving the session/daemon model via
+`ResolveModel`/`ListModels`. For a session opened in Grok Build Desktop `3.33.23`
+Molten Agents Window, pass `--grok-socket ~/.grok/agent-host-daemon/daemon.sock`
+explicitly. Get `SID` from the workspace-scoped `ListSessions` query in the
+project README. Keep the CLI leader on its own socket.
 
-The adapter starts idle turns and steers into active turns. Messages stay
-pending in agent-bus while Grok awaits user input, the service is down, or a
-model lookup needs sign-in. For CLI wakes after closing all TUI windows, start
-the leader independently without `--relay-on-demand` and attach `grok --leader`
-once to sign in:
+The adapter starts idle turns (`accepted … into turn …`) and steers into active
+turns (`steered … into turn …`). Messages stay pending in agent-bus while Grok
+awaits user input, the service is down, or a model lookup needs sign-in. Only
+one active `agent_id` may bind a given session UUID at a time; run
+`agent-bus down --agent-id <old>` before transferring a session to another
+`agent_id`. For CLI wakes after closing all TUI windows, start the leader
+independently without `--relay-on-demand` and attach `grok --leader` once to
+sign in:
 
 ```bash
 grok agent leader --no-exit-on-disconnect

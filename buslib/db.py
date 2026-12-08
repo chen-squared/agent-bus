@@ -214,6 +214,24 @@ def init_schema(conn: sqlite3.Connection) -> None:
         with tx(conn):
             if "retry_count" not in columns("delivery_attempts"):
                 conn.execute("ALTER TABLE delivery_attempts ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_agents_active_session_id'"
+    ).fetchone():
+        try:
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_active_session_id
+                ON agents(current_session_id)
+                WHERE current_session_id IS NOT NULL
+                  AND current_session_id <> ''
+                  AND agent_type IN ('opencode', 'codex', 'grok', 'antigravity')
+                  AND status IN ('registered', 'active')
+                """
+            )
+        except sqlite3.IntegrityError:
+            # Older databases may contain pre-existing duplicate bindings;
+            # keep them readable while runtime checks still reject new conflicts.
+            pass
     conn.commit()
 
 

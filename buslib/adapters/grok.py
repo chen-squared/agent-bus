@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import socket
 import stat
 import subprocess
 import uuid
@@ -19,6 +21,7 @@ _SCHEMA = "1"
 _STATUS = "AGENT_HOST_SESSION_STATUS_"
 _DELIVERY = "AGENT_HOST_SEND_DELIVERY_"
 _REJECTIONS = {"invalid_argument", "out_of_range", "permission_denied", "unauthenticated", "unimplemented"}
+_LISTENING_RE = re.compile(r"listening at\s+(\S+)")
 
 
 def grok_session_id(value: str) -> str:
@@ -28,18 +31,168 @@ def grok_session_id(value: str) -> str:
         raise SystemExit("error: Grok --session-id must be a session UUID") from None
 
 
-def grok_socket_path(value: str | None) -> str:
-    if value:
-        return str(Path(value).expanduser().resolve())
-    home = Path(os.environ.get("GROK_HOME") or Path.home() / ".grok").expanduser()
-    return str((home / "leader.sock.daemon").resolve())
+def _grok_home() -> Path:
+    return Path(os.environ.get("GROK_HOME") or Path.home() / ".grok").expanduser()
+
+
+def _normalize_socket_path(value: str) -> str:
+    raw = value.strip()
+    if raw.startswith("unix://"):
+        raw = raw[len("unix://"):]
+    return str(Path(raw).expanduser().resolve())
+
+
+def grok_socket_is_pinned(value: str | None = None) -> bool:
+    return bool(
+        (value and value.strip())
+        or (os.environ.get("AGENT_BUS_GROK_SOCKET") or "").strip()
+        or (os.environ.get("GROK_AGENT_HOST_SOCKET") or "").strip()
+    )
+
+
+def _is_live_user_socket(path: Path, timeout: float = 0.5) -> bool:
+    """Verify path is a private user-owned Unix socket with an active listener.
+
+    Checking existence or S_ISSOCK alone accepts stale socket files left behind
+    by crashed or stopped Grok daemons; a non-destructive connect() rejects them.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _probe_grok_agent_host_status(home: Path) -> Path | None:
+    candidates: list[str] = []
+    for rel in (home / "bin" / "grok", home / "bin" / "agent"):
+        if rel.is_file() and os.access(rel, os.X_OK):
+            candidates.append(str(rel))
+    which_grok = shutil.which("grok")
+    if which_grok and which_grok not in candidates:
+        candidates.append(which_grok)
+    for binary in candidates:
+        try:
+            proc = subprocess.run(
+                [binary, "agent-host", "status"],
+                capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        output = f"{proc.stdout}\n{proc.stderr}"
+        match = _LISTENING_RE.search(output)
+        if match:
+            return Path(match.group(1)).expanduser().resolve()
+    return None
+
+
+def _active_session_socket(home: Path, session_id: str | None) -> Path | None:
+    if not session_id:
+        return None
+    active_file = home / "active_sessions.json"
+    try:
+        data = json.loads(active_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entries: list[dict[str, Any]] = []
+    if isinstance(data, list):
+        entries = [item for item in data if isinstance(item, dict)]
+    elif isinstance(data, dict):
+        if isinstance(data.get("sessions"), list):
+            entries = [item for item in data["sessions"] if isinstance(item, dict)]
+        else:
+            for key, value in data.items():
+                if isinstance(value, dict):
+                    entries.append({"session_id": key, **value})
+    for entry in entries:
+        sid = entry.get("session_id") or entry.get("sessionId")
+        pid = entry.get("pid")
+        if sid == session_id and isinstance(pid, int) and pid > 0:
+            return (home / "agent-host" / f"daemon-{pid}.sock").resolve()
+    return None
+
+
+def _candidate_grok_sockets(
+    *, session_id: str | None = None, grok_home: Path | None = None,
+) -> list[Path]:
+    home = (grok_home or _grok_home()).expanduser()
+    ordered: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path | None) -> None:
+        if path is None:
+            return
+        resolved = path.expanduser().resolve()
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            ordered.append(resolved)
+
+    add(home / "leader.sock.daemon")
+    add(home / "agent-host" / "daemon.sock")
+    add(_probe_grok_agent_host_status(home))
+    add(_active_session_socket(home, session_id))
+    agent_host_dir = home / "agent-host"
+    if agent_host_dir.is_dir():
+        pid_socks: list[tuple[float, Path]] = []
+        for entry in agent_host_dir.glob("daemon-*.sock"):
+            try:
+                mtime = entry.lstat().st_mtime
+            except OSError:
+                continue
+            pid_socks.append((mtime, entry))
+        for _, entry in sorted(pid_socks, key=lambda item: item[0], reverse=True):
+            add(entry)
+    return ordered
+
+
+def _live_grok_sockets(
+    *, session_id: str | None = None, grok_home: Path | None = None,
+) -> list[Path]:
+    return [
+        cand for cand in _candidate_grok_sockets(session_id=session_id, grok_home=grok_home)
+        if _is_live_user_socket(cand)
+    ]
+
+
+def discover_grok_socket(
+    *, session_id: str | None = None, grok_home: Path | None = None,
+) -> str | None:
+    live = _live_grok_sockets(session_id=session_id, grok_home=grok_home)
+    return str(live[0]) if live else None
+
+
+def grok_socket_path(value: str | None = None, *, session_id: str | None = None) -> str:
+    if value and value.strip():
+        return _normalize_socket_path(value)
+    env_bus = (os.environ.get("AGENT_BUS_GROK_SOCKET") or "").strip()
+    if env_bus:
+        return _normalize_socket_path(env_bus)
+    env_vendor = (os.environ.get("GROK_AGENT_HOST_SOCKET") or "").strip()
+    if env_vendor:
+        return _normalize_socket_path(env_vendor)
+    discovered = discover_grok_socket(session_id=session_id)
+    if discovered:
+        return discovered
+    return str((_grok_home() / "leader.sock.daemon").resolve())
 
 
 class GrokAdapter:
     def __init__(self, session_id: str, cwd: str, socket: str | None = None):
         self.session_id = grok_session_id(session_id)
         self.cwd = str(Path(cwd).resolve())
-        self.socket = Path(grok_socket_path(socket))
+        self._pinned_socket = grok_socket_is_pinned(socket)
+        self.socket = Path(grok_socket_path(socket, session_id=self.session_id))
         self.curl = shutil.which("curl")
         if self.curl is None:
             raise SystemExit("error: the Grok adapter requires curl with HTTP/2 support")
@@ -127,8 +280,30 @@ class GrokAdapter:
             raise AdapterError("Grok Agent Host does not support the expected local Agent Host protocol")
         return host
 
+    def _resolve_host_and_session(self) -> tuple[tuple[int, int], dict[str, Any]]:
+        try:
+            host = self._checked_host()
+            return host, self._session(host)
+        except TransientAdapterError as initial_error:
+            if self._pinned_socket:
+                raise
+            original_socket = self.socket
+            for candidate in _live_grok_sockets(session_id=self.session_id):
+                if candidate == original_socket:
+                    continue
+                self.socket = candidate
+                try:
+                    host = self._checked_host()
+                    session = self._session(host)
+                except AdapterError:
+                    continue
+                print(f"[grok] switched Agent Host socket to {self.socket}", flush=True)
+                return host, session
+            self.socket = original_socket
+            raise initial_error
+
     def probe(self) -> dict[str, Any]:
-        session = self._session(self._checked_host())
+        _, session = self._resolve_host_and_session()
         return {"ok": True, "session_id": self.session_id, "socket": str(self.socket), "status": session.get("status")}
 
     def _cancel_fallback(self, turn_id: str, host: tuple[int, int]) -> str:
@@ -183,8 +358,7 @@ class GrokAdapter:
         return {}
 
     def inject(self, message: dict[str, Any]) -> None:
-        host = self._checked_host()
-        session = self._session(host)
+        host, session = self._resolve_host_and_session()
         status = session.get("status")
         active_turn = session.get("runningTurnId")
         if status == _STATUS + "AWAITING_INPUT":

@@ -51,17 +51,23 @@ from an external shell when possible.
 The package ships an agent-facing skill. Install it once per harness:
 
 ```bash
-agent-bus skill install          # ~/.claude/skills/agent-bus
-agent-bus skill install --dir "${CODEX_HOME:-$HOME/.codex}/skills" # Codex
-agent-bus skill path             # source and install paths
-agent-bus skill show             # print the bundled SKILL.md
+agent-bus skill install                    # auto-detect (~/.claude/skills, or ~/.cursor/skills when only ~/.cursor/~/.grok exists)
+agent-bus skill install --harness claude   # ~/.claude/skills/agent-bus
+agent-bus skill install --harness cursor   # ~/.cursor/skills/agent-bus
+agent-bus skill install --harness grok     # ~/.cursor/skills/agent-bus (Grok Build scans ~/.cursor/skills, not ~/.claude/skills)
+agent-bus skill install --harness codex    # "${CODEX_HOME:-$HOME/.codex}/skills/agent-bus"
+agent-bus skill path                       # source and install paths
+agent-bus skill show                       # print the bundled SKILL.md
 ```
 
 The installer copies `SKILL.md` and writes a `run` launcher pinned to the
 Python interpreter that owns `buslib`, so an agent session can use the skill
 even when the venv is not on PATH. It refuses to overwrite a different file
-unless you pass `--force`. Use `--dir <skills-root>` or
-`AGENT_BUS_SKILL_DIR` for another harness.
+unless you pass `--force`. Use `--harness <claude|cursor|grok|codex>`,
+`--dir <skills-root>`, or `AGENT_BUS_SKILL_DIR` to select a harness root.
+Never install user skills into `~/.cursor/skills-cursor`: that directory is
+managed by Cursor / Grok Build and may be overwritten on updates (the installer
+refuses it unless `--force` is passed).
 
 This skill replaces the `byobu-send` and `byobu-communicate` skills. Remove any
 previously installed copies (and the `cc-switch`/dotfile targets behind their
@@ -150,10 +156,10 @@ Both routes deliver directly to the App Server without writing a Codex queue ite
 ### Grok Build CLI and Desktop wake
 
 The `grok` adapter uses Grok Build's local Agent Host. It was verified with
-unified Grok Build CLI `2.0.13` and Grok Build Desktop `3.33.23` (Molten Agents
-Window) and requires `curl` with HTTP/2 support. From the session's workspace,
-open the target chat in shared daemon mode. If another CLI instance already owns
-it, close that instance first.
+unified Grok Build CLI `2.0.13` / `2.0.15` and Grok Build Desktop `3.33.23`
+(Molten Agents Window) and requires `curl` with HTTP/2 support. From the
+session's workspace, open the target chat in shared daemon mode. If another
+CLI instance already owns it, close that instance first.
 
 ```bash
 grok --leader --resume "$SID"
@@ -171,18 +177,52 @@ pointers without a shell watcher or hooks in the conversation. Idle
 `SendMessage` wakes preserve `session.requestedModel` or resolve
 `session.modelId` / the daemon's `ListModels` default via `ResolveModel` (falling
 back cleanly if `ListModels` is unimplemented on local-admission hosts) so turns
-do not fall back to an unavailable default model. Use `--grok-socket` or
-`AGENT_BUS_GROK_SOCKET` to select another local Unix socket owned by your user.
-The default is `leader.sock.daemon` under `${GROK_HOME:-$HOME/.grok}`. With a custom
-Grok `--leader-socket`, pass that path with `.daemon` appended. Check it with
-`grok agent-host status --socket /path/to/leader.sock.daemon`.
+do not fall back to an unavailable default model.
 
-When the session is idle, the notifier starts a turn. During an active turn,
-it steers into that turn. If Grok falls back to a queued turn during a race,
-the notifier cancels that queued copy before retrying. A copy already running
-is kept. When the session is awaiting user input, the pointer stays pending
-in agent-bus. `acked` records acceptance by Agent Host. An actual reply confirms
-the agent handled the message.
+#### Grok Build CLI socket paths and auto-discovery
+
+Grok Build CLI (`2.0.15`) listens on a different Agent Host Unix socket
+depending on how the CLI was launched:
+
+| Launch mode | Agent Host Unix socket |
+| --- | --- |
+| `agent` / `grok` (default, no `--leader`) | `${GROK_HOME:-$HOME/.grok}/agent-host/daemon-<PID>.sock` |
+| `agent --leader` / `grok --leader` (no `--leader-socket`) | `${GROK_HOME:-$HOME/.grok}/agent-host/daemon.sock` |
+| `agent --leader --leader-socket ~/.grok/leader.sock` | `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` |
+| Grok Build Desktop (Molten Agents Window) | `~/.grok/agent-host-daemon/daemon.sock` (pass `--grok-socket` explicitly) |
+
+Socket resolution order:
+
+1. `--grok-socket` (or `AGENT_BUS_GROK_SOCKET`) — pinned explicitly.
+2. `GROK_AGENT_HOST_SOCKET` — Grok Build's own environment variable, pinned explicitly.
+3. Unpinned auto-discovery — probes live user-owned Unix sockets via an actual
+   `connect()` check (rejecting stale `.sock` files left behind by dead daemons):
+   `leader.sock.daemon`, `agent-host/daemon.sock`, `grok agent-host status`,
+   `active_sessions.json` (`daemon-<PID>.sock`), and `agent-host/daemon-*.sock`.
+   When unpinned, the notifier also rediscovers across live sockets if a Grok
+   daemon restarts or multiple daemons coexist on the host (always verifying
+   `GetDaemonInfo` + `ListSessions` ownership for `session_id` and `cwd`).
+4. Fallback `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` when no daemon is
+   listening yet.
+
+With a custom Grok `--leader-socket`, pass that path with `.daemon` appended.
+Verify a live listener with `grok agent-host status --socket /path/to/socket`.
+
+When the session is idle, the notifier starts a turn (`accepted … into turn …`
+via `SendMessage`). During an active turn, it steers into that turn
+(`steered … into turn …` via `SendAction`). When verifying idle wakes, confirm
+the log reports `accepted` (not `steered`, which only tests mid-turn injection).
+If Grok falls back to a queued turn during a race, the notifier cancels that
+queued copy before retrying. A copy already running is kept. When the session
+is awaiting user input, the pointer stays pending in agent-bus. `acked` records
+acceptance by Agent Host. An actual reply confirms the agent handled the message.
+
+One session UUID can only be actively bound to one `agent_id` at a time:
+`register`, `heartbeat`, `up`, and the notifier's session lock reject a second
+`agent_id` claiming the same `opencode`/`codex`/`grok`/`antigravity` session
+until the first agent is stopped (`agent-bus down --agent-id <old>`) or rebound.
+Multiple distinct sessions on the same host share one Agent Host socket and one
+`bus.db`, each with its own `agent_id`, token, pid file, and notifier.
 
 To receive wakes after closing all Grok terminal windows, start the shared
 leader independently before opening the session. If an automatically started
@@ -584,6 +624,69 @@ State resolution:
 
 `bus.py`, `bus_agent.py`, and `bus_daemon.py` are thin compatibility entry
 points over `buslib`; they are not required after installation.
+
+### Running notifiers under systemd (`--user`, Linux)
+
+For long-lived hosts (including multiple concurrent Grok Build or OpenCode
+agents on one machine), run one systemd template instance per `agent_id` using
+`agent-bus up --foreground`, plus **one** HTTP daemon per machine if you accept
+cross-machine handoffs:
+
+`~/.config/systemd/user/agent-bus-notifier@.service`:
+
+```ini
+[Unit]
+Description=agent-bus notifier for %i
+After=network-online.target
+
+[Service]
+Type=simple
+# Do NOT use the leading "-" (EnvironmentFile=-...): if the env file is missing,
+# `agent-bus up` falls back to the stale `current_session_id` already stored in
+# bus.db and silently binds the wrong session instead of failing fast.
+EnvironmentFile=%h/.config/agent-bus/%i.env
+# Omit --verify-session here so a boot race before Grok/OpenCode starts retries
+# cleanly on the notifier poll loop instead of crash-looping the unit.
+ExecStart=%h/.venv/bin/agent-bus up --agent-id %i --foreground --quiet
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Create one `0600` env file per agent (`~/.config/agent-bus/<agent-id>.env`),
+with a unique `AGENT_BUS_SESSION` per `agent_id`:
+
+```dotenv
+AGENT_BUS_ADAPTER=grok
+AGENT_BUS_SESSION=<session-uuid>
+AGENT_BUS_CWD=/path/to/workspace
+# Optional: pin a specific socket; omit to auto-discover live Grok Agent Host sockets.
+# AGENT_BUS_GROK_SOCKET=/home/you/.grok/leader.sock.daemon
+```
+
+Enable and start per agent:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agent-bus-notifier@dev12-grok-a.service
+```
+
+Multi-instance operational rules:
+
+- **One unit instance per `agent_id`**: never pass `--force` in `ExecStart` and
+  never run two units for the same `agent_id`; `--force` from two supervisors
+  will ping-pong kill each other.
+- **One active `agent_id` per session UUID**: `register`, `heartbeat`, `up`,
+  and the notifier's session `flock` reject two agents binding the same
+  `opencode`/`codex`/`grok`/`antigravity` session. Run
+  `agent-bus down --agent-id <old>` (or stop its unit) before transferring a
+  session to another `agent_id`.
+- **Shared state, isolated processes**: all agents on a host share one `bus.db`
+  (WAL mode) and one Grok Agent Host daemon can serve multiple sessions, while
+  each notifier has its own `flock`, pid file, token, and routing queue. Run
+  at most one `agent-bus-daemon` per host/port.
 
 ### Trust boundary
 

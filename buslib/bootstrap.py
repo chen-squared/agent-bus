@@ -36,11 +36,16 @@ from .adapters.antigravity import (
 )
 from .adapters.base import AdapterError
 from .adapters.codex import codex_thread_id
-from .adapters.grok import GrokAdapter, grok_session_id, grok_socket_path
-from .agents import cmd_register, resolve_opencode_cli
-from .config import BUS_HOME, ensure_home, home_info, json_dumps, log_dir, run_dir
-from .db import connect, db_path
-from .notifier import main as notifier_main
+from .adapters.grok import GrokAdapter, grok_session_id, grok_socket_is_pinned, grok_socket_path
+from .agents import (
+    SESSION_SCOPED_AGENT_TYPES,
+    cmd_register,
+    require_unique_session,
+    resolve_opencode_cli,
+)
+from .config import BUS_HOME, ensure_home, home_info, json_dumps, log_dir, now, run_dir
+from .db import connect, db_path, tx
+from .notifier import check_session_lock, main as notifier_main
 from .validation import validate_id
 
 
@@ -339,7 +344,7 @@ def _notifier_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--cli", args.cli]
     if args.codex_remote:
         argv += ["--codex-remote", args.codex_remote]
-    if args.adapter == "grok":
+    if args.adapter == "grok" and getattr(args, "grok_pinned", True) and args.grok_socket:
         argv += ["--grok-socket", args.grok_socket]
     if args.adapter == "antigravity" and args.antigravity_ls_address:
         argv += ["--antigravity-ls-address", args.antigravity_ls_address]
@@ -514,9 +519,18 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
     if adapter == "codex":
         args.session_id = codex_thread_id(args.session_id)
+    grok_pinned = False
+    grok_configured_socket: str | None = None
     if adapter == "grok":
         args.session_id = grok_session_id(args.session_id)
-        args.grok_socket = grok_socket_path(args.grok_socket)
+        grok_pinned = grok_socket_is_pinned(args.grok_socket)
+        grok_configured_socket = (
+            grok_socket_path(args.grok_socket, session_id=args.session_id)
+            if grok_pinned
+            else None
+        )
+        args.grok_socket = grok_configured_socket or grok_socket_path(None, session_id=args.session_id)
+        args.grok_pinned = grok_pinned
     ag_csrf = ""
     ag_pinned = False
     ag_configured_ls_address: str | None = None
@@ -586,12 +600,15 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
     elif adapter == "grok":
         try:
-            session_probe = GrokAdapter(args.session_id, args.cwd, args.grok_socket).probe()
+            session_probe = GrokAdapter(args.session_id, args.cwd, grok_configured_socket).probe()
         except AdapterError as exc:
             if args.verify_session:
                 raise SystemExit(f"error: Grok session verification failed: {exc}") from None
             session_probe = {"ok": False, "probe_error": str(exc)}
             print(f"warning: Grok session probe failed: {exc}", file=sys.stderr)
+        else:
+            if isinstance(session_probe.get("socket"), str) and session_probe["socket"]:
+                args.grok_socket = session_probe["socket"]
     elif adapter == "antigravity":
         if ag_discovered_probe is not None:
             session_probe = ag_discovered_probe
@@ -635,6 +652,12 @@ def cmd_up(args: argparse.Namespace) -> int:
     env["AGENT_BUS_CWD"] = args.cwd
     if adapter == "antigravity" and ag_csrf:
         env["ANTIGRAVITY_CSRF_TOKEN"] = ag_csrf
+    if adapter in SESSION_SCOPED_AGENT_TYPES and args.session_id:
+        with contextlib.closing(connect()) as conn:
+            require_unique_session(conn, args.agent_id, args.agent_type, args.session_id)
+            if args.agent_type != adapter:
+                require_unique_session(conn, args.agent_id, adapter, args.session_id)
+        check_session_lock(adapter, args.session_id, args.agent_id)
     existing = _find_notifier(args.agent_id)
     if existing is not None and not args.force:
         if adapter in {"codex", "grok", "antigravity"}:
@@ -648,10 +671,23 @@ def cmd_up(args: argparse.Namespace) -> int:
                     binding.get("adapter"), binding.get("session_id"), binding.get("codex_remote"),
                 ) if isinstance(binding, dict) else None
             elif adapter == "grok":
-                expected = (adapter, args.session_id, args.grok_socket, args.cwd)
-                actual = (
-                    binding.get("adapter"), binding.get("session_id"), binding.get("grok_socket"), binding.get("cwd"),
-                ) if isinstance(binding, dict) else None
+                expected = (adapter, args.session_id, grok_pinned, grok_configured_socket, args.cwd)
+                if isinstance(binding, dict):
+                    if "grok_pinned" in binding:
+                        actual_pinned = bool(binding.get("grok_pinned"))
+                        actual_socket = binding.get("grok_configured_socket") if actual_pinned else None
+                    else:
+                        actual_pinned = grok_pinned
+                        actual_socket = binding.get("grok_socket") if grok_pinned else None
+                    actual = (
+                        binding.get("adapter"),
+                        binding.get("session_id"),
+                        actual_pinned,
+                        actual_socket,
+                        binding.get("cwd"),
+                    )
+                else:
+                    actual = None
             else:
                 expected_bind_addr = (
                     ag_configured_ls_address
@@ -729,6 +765,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
             "grok_socket": args.grok_socket if adapter == "grok" else None,
+            "grok_configured_socket": grok_configured_socket if adapter == "grok" else None,
+            "grok_pinned": grok_pinned if adapter == "grok" else None,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
             "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
             "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
@@ -769,6 +807,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             "session_id": args.session_id,
             "codex_remote": args.codex_remote,
             "grok_socket": args.grok_socket if adapter == "grok" else None,
+            "grok_configured_socket": grok_configured_socket if adapter == "grok" else None,
+            "grok_pinned": grok_pinned if adapter == "grok" else None,
             "antigravity_ls_address": args.antigravity_ls_address if adapter == "antigravity" else None,
             "antigravity_configured_ls_address": ag_configured_ls_address if adapter == "antigravity" else None,
             "antigravity_pinned": ag_pinned if adapter == "antigravity" else None,
@@ -808,6 +848,13 @@ def cmd_down(args: argparse.Namespace) -> int:
         notifier = _stop_process(existing, label=f"notifier-{args.agent_id}", force=args.force)
     for path in (_notifier_pid_path(args.agent_id), _legacy_notifier_pid_path(args.agent_id)):
         _remove_pid(path)
+    if db_path().exists():
+        with contextlib.closing(connect()) as conn:
+            with tx(conn):
+                conn.execute(
+                    "UPDATE agents SET status='stopped', updated_at=? WHERE agent_id=? AND status IN ('registered','active')",
+                    (now(), args.agent_id),
+                )
 
     daemon: dict[str, Any] | None = None
     if args.daemon:
@@ -879,9 +926,11 @@ Check:
   agent-bus liveness --agent-id <id>
 
 Agent skill:
-  agent-bus skill install          # ~/.claude/skills/agent-bus (copy + launcher)
-  agent-bus skill show             # print the bundled SKILL.md
-  agent-bus skill path             # show source and install paths
+  agent-bus skill install                  # auto-detect (~/.claude/skills or ~/.cursor/skills)
+  agent-bus skill install --harness grok   # ~/.cursor/skills/agent-bus (Cursor & Grok Build)
+  agent-bus skill install --harness codex  # ${{CODEX_HOME:-~/.codex}}/skills/agent-bus
+  agent-bus skill show                     # print the bundled SKILL.md
+  agent-bus skill path                     # show source and install paths
 
 Talk:
   agent-bus send --from <id> --to <peer> --text "hello"

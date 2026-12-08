@@ -15,7 +15,8 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
+from pathlib import Path
 
 from .adapters import (
     Adapter,
@@ -30,7 +31,7 @@ from .adapters import (
     TransientAdapterError,
     is_transient_error,
 )
-from .agents import cmd_heartbeat, resolve_opencode_cli, sweep_agents
+from .agents import SESSION_SCOPED_AGENT_TYPES, cmd_heartbeat, resolve_opencode_cli, sweep_agents
 from .config import BUS_HOME, load_token, row_to_dict, sha256_text
 from .db import connect, db_path, tx
 from .delivery import commit_group_digest, materialize_attachments, poll_group_digest
@@ -303,6 +304,56 @@ def _build_adapter(args: argparse.Namespace, session_id: str | None) -> Adapter:
     raise SystemExit(f"error: unknown adapter {adapter_kind}")
 
 
+def session_lock_path(db: Path, adapter: str, session_id: str) -> Path:
+    return db.parent / f".agent-bus-session-{sha256_text(f'{db.name}/{adapter}/{session_id}')}.lock"
+
+
+def _read_session_lock_holder(path: Path) -> dict[str, object] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _session_lock_error(adapter: str, session_id: str, holder: dict[str, object] | None) -> str:
+    owner = holder.get("agent_id") if isinstance(holder, dict) else None
+    pid = holder.get("pid") if isinstance(holder, dict) else None
+    if isinstance(owner, str) and owner:
+        pid_part = f" (pid {pid})" if isinstance(pid, int) else ""
+        return (
+            f"error: session {session_id} ({adapter}) is already owned by a running notifier "
+            f"for agent {owner!r}{pid_part}; stop it with 'agent-bus down --agent-id {owner}' "
+            "or use a distinct session"
+        )
+    return (
+        f"error: session {session_id} ({adapter}) is already owned by another running notifier; "
+        "stop that notifier first or use a distinct session"
+    )
+
+
+def check_session_lock(adapter: str, session_id: str | None, agent_id: str) -> None:
+    if adapter not in SESSION_SCOPED_AGENT_TYPES or not session_id:
+        return
+    lock_path = session_lock_path(db_path(), adapter, session_id)
+    if not lock_path.exists():
+        return
+    try:
+        lock_file = lock_path.open("r+")
+    except OSError:
+        return
+    with lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = _read_session_lock_holder(lock_path)
+            if isinstance(holder, dict) and holder.get("agent_id") == agent_id:
+                return
+            raise SystemExit(_session_lock_error(adapter, session_id, holder)) from None
+        else:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
 def _run(args: argparse.Namespace, on_start: Callable[[], None] | None) -> int:
     agent_id = args.agent_id
     session_id = args.session_id
@@ -315,15 +366,44 @@ def _run(args: argparse.Namespace, on_start: Callable[[], None] | None) -> int:
     if args.adapter == "command" and args.allow_unsafe_text and "{text}" in (args.notify_cmd or ""):
         log("warning: unsafe {text} interpolation is enabled for the notify command", agent_id)
 
-    if on_start is not None:
-        on_start()
+    adapter_session = getattr(adapter, "session_id", getattr(adapter, "target", ""))
+    with ExitStack() as stack:
+        if args.adapter in SESSION_SCOPED_AGENT_TYPES and adapter_session:
+            slock_path = session_lock_path(db_path(), args.adapter, str(adapter_session))
+            slock = stack.enter_context(slock_path.open("a+"))
+            try:
+                fcntl.flock(slock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                holder = _read_session_lock_holder(slock_path)
+                raise SystemExit(_session_lock_error(args.adapter, str(adapter_session), holder)) from None
+            slock.seek(0)
+            slock.truncate()
+            slock.write(json.dumps({
+                "agent_id": agent_id,
+                "adapter": args.adapter,
+                "session_id": str(adapter_session),
+                "pid": os.getpid(),
+            }) + "\n")
+            slock.flush()
+
+        if on_start is not None:
+            on_start()
+        return _run_loop(args, agent_id, session_id, adapter, str(adapter_session))
+
+
+def _run_loop(
+    args: argparse.Namespace,
+    agent_id: str,
+    session_id: str | None,
+    adapter: Adapter,
+    adapter_session: str,
+) -> int:
     last_heartbeat = 0.0
     last_sweep = 0.0
     last_outbox = 0.0
     transient_streak = 0
     transient_backoff_until = 0.0
     max_transient_backoff = max(args.poll, _env_float("AGENT_BUS_TRANSIENT_BACKOFF_MAX", 15.0))
-    adapter_session = getattr(adapter, "session_id", getattr(adapter, "target", ""))
     explicit_session = args.session_id is not None
     log(f"started adapter={args.adapter} session={adapter_session} home={BUS_HOME} db={db_path()}", agent_id)
 
@@ -466,7 +546,7 @@ def _run(args: argparse.Namespace, on_start: Callable[[], None] | None) -> int:
         time.sleep(args.poll)
 
 
-__all__ = ["main"]
+__all__ = ["check_session_lock", "main", "session_lock_path"]
 
 
 if __name__ == "__main__":

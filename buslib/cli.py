@@ -32,7 +32,7 @@ from .remote import (
     cmd_peer_remove, cmd_status,
 )
 from .cursor_wake import add_parser as add_cursor_parser
-from .skill import cmd_skill_install, cmd_skill_path, cmd_skill_show
+from .skill import HARNESS_CHOICES, cmd_skill_install, cmd_skill_path, cmd_skill_show
 from .validation import nonneg_float, nonneg_int, validate_id
 
 
@@ -66,7 +66,11 @@ def main() -> int:
     p.add_argument("--allow-unsafe-text", action="store_true", default=os.environ.get("AGENT_BUS_ALLOW_UNSAFE_TEXT") == "1")
     p.add_argument("--cli", default=None, help="OpenCode or Antigravity agentapi CLI path (default: autodetect)")
     p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="Codex app-server endpoint on the recipient's host (default: local Codex)")
-    p.add_argument("--grok-socket", default=os.environ.get("AGENT_BUS_GROK_SOCKET"), help="local Grok Agent Host Unix socket (default: ~/.grok/leader.sock.daemon)")
+    p.add_argument(
+        "--grok-socket",
+        default=os.environ.get("AGENT_BUS_GROK_SOCKET"),
+        help="local Grok Agent Host Unix socket (default: GROK_AGENT_HOST_SOCKET, or auto-discover live leader.sock.daemon / agent-host/daemon*.sock)",
+    )
     p.add_argument("--antigravity-ls-address", default=None, help="Antigravity language server host:port (default: ANTIGRAVITY_LS_ADDRESS)")
     p.add_argument(
         "--antigravity-rediscover",
@@ -115,10 +119,12 @@ def main() -> int:
     ss = skill_sub.add_parser("show", help="print the bundled SKILL.md")
     ss.set_defaults(func=cmd_skill_show)
     sp = skill_sub.add_parser("path", help="show where the skill is bundled and installed")
-    sp.add_argument("--dir", help="skills root (default: ~/.claude/skills or AGENT_BUS_SKILL_DIR)")
+    sp.add_argument("--dir", help="skills root (overrides --harness / AGENT_BUS_SKILL_DIR)")
+    sp.add_argument("--harness", choices=HARNESS_CHOICES, help="target harness skills root (claude|cursor|grok|codex)")
     sp.set_defaults(func=cmd_skill_path)
     si = skill_sub.add_parser("install", help="install the skill and its launcher into a harness")
-    si.add_argument("--dir", help="skills root (default: ~/.claude/skills or AGENT_BUS_SKILL_DIR)")
+    si.add_argument("--dir", help="skills root (overrides --harness / AGENT_BUS_SKILL_DIR)")
+    si.add_argument("--harness", choices=HARNESS_CHOICES, help="target harness skills root (claude|cursor|grok|codex)")
     si.add_argument("--force", action="store_true", help="replace an existing different skill or launcher")
     si.add_argument("--dry-run", action="store_true", help="report what would change without writing")
     si.set_defaults(func=cmd_skill_install)

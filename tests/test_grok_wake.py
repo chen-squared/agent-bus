@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from buslib.adapters.base import AdapterError, DeliveryUnknownError, TransientAdapterError
-from buslib.adapters.grok import GrokAdapter
+from buslib.adapters.grok import (
+    GrokAdapter,
+    _is_live_user_socket,
+    grok_socket_is_pinned,
+    grok_socket_path,
+)
 
 SESSION = "79d4d886-f9fa-4d2f-9d22-e57e692818a0"
 ACTIVE = "6f560de9-815c-462c-bef4-45bc07bc511b"
@@ -256,3 +265,148 @@ def test_unrelated_model_lookup_precondition_is_permanent(adapter, monkeypatch):
     with pytest.raises(AdapterError, match="failed_precondition") as raised:
         adapter._rpc("ListModels", {}, HOST)
     assert type(raised.value) is AdapterError
+
+
+@contextmanager
+def _listening_unix_socket(path: Path, mode: int = 0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(path))
+        os.chmod(path, mode)
+        srv.listen(4)
+        yield path
+    finally:
+        srv.close()
+
+
+def test_grok_socket_path_precedence_and_unix_prefix(tmp_path, monkeypatch):
+    grok_home = tmp_path / ".grok"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+    monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+
+    assert not grok_socket_is_pinned(None)
+    assert grok_socket_path(None) == str((grok_home / "leader.sock.daemon").resolve())
+
+    vendor_sock = tmp_path / "vendor.sock"
+    monkeypatch.setenv("GROK_AGENT_HOST_SOCKET", f"unix://{vendor_sock}")
+    assert grok_socket_is_pinned(None)
+    assert grok_socket_path(None) == str(vendor_sock.resolve())
+
+    bus_sock = tmp_path / "bus.sock"
+    monkeypatch.setenv("AGENT_BUS_GROK_SOCKET", str(bus_sock))
+    assert grok_socket_path(None) == str(bus_sock.resolve())
+
+    explicit_sock = tmp_path / "explicit.sock"
+    assert grok_socket_path(f"unix://{explicit_sock}") == str(explicit_sock.resolve())
+
+
+def test_grok_socket_discovery_rejects_stale_and_group_writable_sockets(tmp_path, monkeypatch):
+    grok_home = tmp_path / "g"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+    monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+
+    stale_leader = grok_home / "leader.sock.daemon"
+    stale_leader.parent.mkdir(parents=True, exist_ok=True)
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dead.bind(str(stale_leader))
+    os.chmod(stale_leader, 0o600)
+    dead.close()  # Leave stale socket file on disk with no listener.
+    assert not _is_live_user_socket(stale_leader)
+
+    daemon_sock = grok_home / "agent-host" / "daemon.sock"
+    with _listening_unix_socket(daemon_sock, mode=0o660):
+        # Group-writable sockets must still be rejected.
+        assert not _is_live_user_socket(daemon_sock)
+        assert grok_socket_path(None) == str(stale_leader.resolve())
+
+    with _listening_unix_socket(daemon_sock, mode=0o600):
+        assert _is_live_user_socket(daemon_sock)
+        assert grok_socket_path(None) == str(daemon_sock.resolve())
+
+
+def test_grok_socket_discovery_uses_status_and_active_sessions(tmp_path, monkeypatch):
+    grok_home = tmp_path / "g"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+
+    sock_111 = grok_home / "agent-host" / "daemon-111.sock"
+    sock_222 = grok_home / "agent-host" / "daemon-222.sock"
+    status_sock = grok_home / "custom-status.sock"
+
+    with (
+        _listening_unix_socket(sock_111),
+        _listening_unix_socket(sock_222),
+        _listening_unix_socket(status_sock),
+    ):
+        os.utime(sock_111, (1000, 1000))
+        os.utime(sock_222, (2000, 2000))
+        (grok_home / "active_sessions.json").write_text(json.dumps([
+            {"session_id": SESSION, "pid": 111, "cwd": str(tmp_path)},
+        ]))
+
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: status_sock)
+        assert grok_socket_path(None, session_id=SESSION) == str(status_sock.resolve())
+
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+        assert grok_socket_path(None, session_id=SESSION) == str(sock_111.resolve())
+        assert grok_socket_path(None, session_id=NEW) == str(sock_222.resolve())
+
+
+def test_grok_unpinned_adapter_rediscovers_live_socket_owning_session(tmp_path, monkeypatch, capsys):
+    grok_home = tmp_path / "g"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+    monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+    monkeypatch.setattr("buslib.adapters.grok.shutil.which", lambda _: "/usr/bin/curl")
+
+    leader_sock = grok_home / "leader.sock.daemon"
+    daemon_sock = grok_home / "agent-host" / "daemon.sock"
+    with _listening_unix_socket(leader_sock), _listening_unix_socket(daemon_sock):
+        grok = GrokAdapter(SESSION, str(tmp_path), None)
+        assert grok.socket == leader_sock.resolve()
+        assert not grok._pinned_socket
+
+        def fake_rpc(method, body, host, *, write=False):
+            if method == "GetDaemonInfo":
+                return INFO
+            if method == "ListSessions":
+                if grok.socket == leader_sock.resolve():
+                    return {"sessions": []}
+                return session(grok, status="IDLE")
+            raise AssertionError(method)
+
+        monkeypatch.setattr(grok, "_rpc", fake_rpc)
+        result = grok.probe()
+        assert result["ok"] is True
+        assert result["socket"] == str(daemon_sock.resolve())
+        assert grok.socket == daemon_sock.resolve()
+        assert "switched Agent Host socket" in capsys.readouterr().out
+
+
+def test_grok_pinned_adapter_does_not_switch_sockets(tmp_path, monkeypatch):
+    grok_home = tmp_path / "g"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+    monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+    monkeypatch.setattr("buslib.adapters.grok.shutil.which", lambda _: "/usr/bin/curl")
+
+    leader_sock = grok_home / "leader.sock.daemon"
+    daemon_sock = grok_home / "agent-host" / "daemon.sock"
+    with _listening_unix_socket(leader_sock), _listening_unix_socket(daemon_sock):
+        grok = GrokAdapter(SESSION, str(tmp_path), str(leader_sock))
+        assert grok._pinned_socket
+        monkeypatch.setattr(grok, "_rpc", lambda method, body, host, *, write=False: INFO if method == "GetDaemonInfo" else {"sessions": []})
+        with pytest.raises(TransientAdapterError, match="not found"):
+            grok.probe()
+        assert grok.socket == leader_sock.resolve()
+

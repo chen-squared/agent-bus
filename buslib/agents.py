@@ -10,132 +10,218 @@ import secrets
 import sqlite3
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .config import (
     json_dumps, load_token, machine_id, now, parse_capabilities, public_agent,
-    row_to_dict, save_token, sha256_text, token_path,
+    row_to_dict, run_dir, save_token, sha256_text, token_path,
 )
-from .db import connect, require_agent, require_auth
+from .db import connect, require_agent, require_auth, tx
 from .validation import validate_id
+
+SESSION_SCOPED_AGENT_TYPES = frozenset({"opencode", "codex", "grok", "antigravity"})
+_UUID_SESSION_TYPES = frozenset({"codex", "grok", "antigravity"})
+
+
+def normalize_session_id(agent_type: str | None, session_id: str | None) -> str | None:
+    if not session_id:
+        return session_id
+    if agent_type in _UUID_SESSION_TYPES:
+        try:
+            return str(uuid.UUID(session_id))
+        except ValueError:
+            return session_id
+    return session_id
+
+
+def find_session_conflict(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    agent_type: str | None,
+    session_id: str | None,
+) -> sqlite3.Row | None:
+    if agent_type not in SESSION_SCOPED_AGENT_TYPES or not session_id:
+        return None
+    norm = normalize_session_id(agent_type, session_id)
+    if not norm:
+        return None
+    return conn.execute(
+        """
+        SELECT agent_id, agent_type, status, last_heartbeat
+        FROM agents
+        WHERE current_session_id=?
+          AND agent_id<>?
+          AND agent_type IN ('opencode','codex','grok','antigravity')
+          AND status IN ('registered','active')
+        LIMIT 1
+        """,
+        (norm, agent_id),
+    ).fetchone()
+
+
+def require_unique_session(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    agent_type: str | None,
+    session_id: str | None,
+) -> None:
+    conflict = find_session_conflict(conn, agent_id, agent_type, session_id)
+    if conflict is not None:
+        other = conflict["agent_id"]
+        norm = normalize_session_id(agent_type, session_id)
+        raise SystemExit(
+            f"error: session {norm} is already bound to agent {other!r} "
+            f"(type={conflict['agent_type']}, status={conflict['status']}); "
+            f"stop it with 'agent-bus down --agent-id {other}' or rebind it to another session first"
+        )
+
 
 def cmd_register(args: argparse.Namespace) -> int:
     validate_id("agent_id", args.agent_id)
     conn = connect()
-    preexisting = conn.execute(
-        "SELECT token_hash FROM agents WHERE agent_id=?", (args.agent_id,)
-    ).fetchone()
-    token = load_token(args.agent_id)
-    created_token = False
-    if preexisting is not None:
-        # Re-registering used to mint a fresh token unconditionally and
-        # overwrite both tokens/<id>.token and the stored token_hash. Any
-        # local process could then take over any agent id AND invalidate the
-        # real holder's credential. A re-register must present the current
-        # token; deliberate rotation is an explicit, also-authenticated flag.
-        if token is None or sha256_text(token) != preexisting["token_hash"]:
-            conn.close()
-            raise SystemExit(
-                f"error: agent {args.agent_id!r} already exists; re-registering requires its current token "
-                f"(expected at {token_path(args.agent_id)}). Use --rotate-token to intentionally replace it."
-            )
-        if args.rotate_token:
+    try:
+        preexisting = conn.execute(
+            "SELECT token_hash, current_session_id FROM agents WHERE agent_id=?", (args.agent_id,)
+        ).fetchone()
+        token = load_token(args.agent_id)
+        created_token = False
+        if preexisting is not None:
+            # Re-registering used to mint a fresh token unconditionally and
+            # overwrite both tokens/<id>.token and the stored token_hash. Any
+            # local process could then take over any agent id AND invalidate the
+            # real holder's credential. A re-register must present the current
+            # token; deliberate rotation is an explicit, also-authenticated flag.
+            if token is None or sha256_text(token) != preexisting["token_hash"]:
+                raise SystemExit(
+                    f"error: agent {args.agent_id!r} already exists; re-registering requires its current token "
+                    f"(expected at {token_path(args.agent_id)}). Use --rotate-token to intentionally replace it."
+                )
+        norm_session = normalize_session_id(args.agent_type, args.session_id)
+        effective_session = (
+            norm_session
+            if norm_session is not None
+            else (preexisting["current_session_id"] if preexisting is not None else None)
+        )
+        require_unique_session(conn, args.agent_id, args.agent_type, effective_session)
+
+        if preexisting is not None:
+            if args.rotate_token:
+                token = secrets.token_urlsafe(32)
+                save_token(args.agent_id, token)
+                created_token = True
+        elif token is None:
             token = secrets.token_urlsafe(32)
             save_token(args.agent_id, token)
             created_token = True
-    elif token is None:
-        token = secrets.token_urlsafe(32)
-        save_token(args.agent_id, token)
-        created_token = True
-    token_hash = sha256_text(token)
-    capabilities = parse_capabilities(args.capabilities)
-    metadata = {}
-    if args.metadata:
+        token_hash = sha256_text(token)
+        capabilities = parse_capabilities(args.capabilities)
+        metadata = {}
+        if args.metadata:
+            try:
+                metadata = json.loads(args.metadata)
+            except json.JSONDecodeError:
+                metadata = {"note": args.metadata}
+        metadata.setdefault("capabilities_schema_version", 1)
+        now_ts = now()
         try:
-            metadata = json.loads(args.metadata)
-        except json.JSONDecodeError:
-            metadata = {"note": args.metadata}
-    metadata.setdefault("capabilities_schema_version", 1)
-    now_ts = now()
-    conn.execute(
-        """
-        INSERT INTO agents (agent_id,agent_type,display_name,model_tier,capabilities,schema_version,
-            token_hash,current_session_id,endpoint,machine_id,status,last_heartbeat,metadata,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(agent_id) DO UPDATE SET
-            agent_type=excluded.agent_type,
-            display_name=COALESCE(excluded.display_name,agents.display_name),
-            model_tier=COALESCE(excluded.model_tier,agents.model_tier),
-            capabilities=CASE WHEN ? THEN excluded.capabilities ELSE agents.capabilities END,
-            schema_version=excluded.schema_version,
-            token_hash=excluded.token_hash,
-            current_session_id=COALESCE(excluded.current_session_id,agents.current_session_id),
-            endpoint=COALESCE(excluded.endpoint,agents.endpoint),
-            machine_id=COALESCE(excluded.machine_id,agents.machine_id),
-            status=excluded.status,
-            metadata=excluded.metadata,
-            updated_at=excluded.updated_at
-        """,
-        (
-            args.agent_id,
-            args.agent_type,
-            args.display_name,
-            args.model_tier,
-            json_dumps(capabilities),
-            1,
-            token_hash,
-            args.session_id,
-            args.endpoint,
-            args.machine_id or machine_id(),
-            "registered",
-            None,
-            json_dumps(metadata),
-            now_ts,
-            now_ts,
-            bool(args.capabilities),
-        ),
-    )
-    conn.commit()
-    print(
-        json_dumps(
-            {
-                "ok": True,
-                "agent_id": args.agent_id,
-                "token_file": str(token_path(args.agent_id)),
-                "created_token": created_token,
-            }
+            with tx(conn):
+                require_unique_session(conn, args.agent_id, args.agent_type, effective_session)
+                conn.execute(
+                    """
+                    INSERT INTO agents (agent_id,agent_type,display_name,model_tier,capabilities,schema_version,
+                        token_hash,current_session_id,endpoint,machine_id,status,last_heartbeat,metadata,created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(agent_id) DO UPDATE SET
+                        agent_type=excluded.agent_type,
+                        display_name=COALESCE(excluded.display_name,agents.display_name),
+                        model_tier=COALESCE(excluded.model_tier,agents.model_tier),
+                        capabilities=CASE WHEN ? THEN excluded.capabilities ELSE agents.capabilities END,
+                        schema_version=excluded.schema_version,
+                        token_hash=excluded.token_hash,
+                        current_session_id=COALESCE(excluded.current_session_id,agents.current_session_id),
+                        endpoint=COALESCE(excluded.endpoint,agents.endpoint),
+                        machine_id=COALESCE(excluded.machine_id,agents.machine_id),
+                        status=excluded.status,
+                        metadata=excluded.metadata,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        args.agent_id,
+                        args.agent_type,
+                        args.display_name,
+                        args.model_tier,
+                        json_dumps(capabilities),
+                        1,
+                        token_hash,
+                        norm_session,
+                        args.endpoint,
+                        args.machine_id or machine_id(),
+                        "registered",
+                        None,
+                        json_dumps(metadata),
+                        now_ts,
+                        now_ts,
+                        bool(args.capabilities),
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            require_unique_session(conn, args.agent_id, args.agent_type, effective_session)
+            raise SystemExit(
+                f"error: session {effective_session} is already bound to another active agent"
+            ) from None
+        print(
+            json_dumps(
+                {
+                    "ok": True,
+                    "agent_id": args.agent_id,
+                    "token_file": str(token_path(args.agent_id)),
+                    "created_token": created_token,
+                }
+            )
         )
-    )
-    conn.close()
-    return 0
+        return 0
+    finally:
+        conn.close()
 
 
 def cmd_heartbeat(args: argparse.Namespace) -> int:
     conn = connect()
-    require_auth(conn, args.agent_id)
-    require_agent(conn, args.agent_id)
-    updates = {
-        "last_heartbeat": now(),
-        "status": "active",
-        "updated_at": now(),
-    }
-    sql = "UPDATE agents SET last_heartbeat=?, status=?, updated_at=?"
-    params: list[Any] = [updates["last_heartbeat"], updates["status"], updates["updated_at"]]
-    if args.session_id is not None:
-        sql += ", current_session_id=?"
-        params.append(args.session_id)
-    if args.endpoint is not None:
-        sql += ", endpoint=?"
-        params.append(args.endpoint)
-    sql += " WHERE agent_id=?"
-    params.append(args.agent_id)
-    conn.execute(sql, params)
-    conn.commit()
-    if not getattr(args, "quiet", False):
-        print(json_dumps({"ok": True, "agent_id": args.agent_id, "heartbeat": updates["last_heartbeat"]}))
-    conn.close()
-    return 0
+    try:
+        require_auth(conn, args.agent_id)
+        row = require_agent(conn, args.agent_id)
+        norm_session = normalize_session_id(row["agent_type"], args.session_id)
+        effective_session = norm_session if norm_session is not None else row["current_session_id"]
+        updates = {
+            "last_heartbeat": now(),
+            "status": "active",
+            "updated_at": now(),
+        }
+        sql = "UPDATE agents SET last_heartbeat=?, status=?, updated_at=?"
+        params: list[Any] = [updates["last_heartbeat"], updates["status"], updates["updated_at"]]
+        if norm_session is not None:
+            sql += ", current_session_id=?"
+            params.append(norm_session)
+        if args.endpoint is not None:
+            sql += ", endpoint=?"
+            params.append(args.endpoint)
+        sql += " WHERE agent_id=?"
+        params.append(args.agent_id)
+        try:
+            with tx(conn):
+                require_unique_session(conn, args.agent_id, row["agent_type"], effective_session)
+                conn.execute(sql, params)
+        except sqlite3.IntegrityError:
+            require_unique_session(conn, args.agent_id, row["agent_type"], effective_session)
+            raise SystemExit(
+                f"error: session {effective_session} is already bound to another active agent"
+            ) from None
+        if not getattr(args, "quiet", False):
+            print(json_dumps({"ok": True, "agent_id": args.agent_id, "heartbeat": updates["last_heartbeat"]}))
+        return 0
+    finally:
+        conn.close()
 
 
 def cmd_agents(args: argparse.Namespace) -> int:
@@ -263,9 +349,44 @@ def cmd_liveness(args: argparse.Namespace) -> int:
         idle_at = probe.get("time_idle_at_ms")
         if idle_at is not None:
             out["idle_for_ms"] = max(0, int(time.time() * 1000) - int(idle_at))
+    elif row["agent_type"] == "grok":
+        from .adapters.base import AdapterError
+        from .adapters.grok import GrokAdapter
+
+        grok_socket = os.environ.get("AGENT_BUS_GROK_SOCKET") or os.environ.get("GROK_AGENT_HOST_SOCKET")
+        grok_cwd = os.environ.get("AGENT_BUS_CWD") or os.getcwd()
+        try:
+            pid_info = json.loads((run_dir() / f"notifier-{args.agent_id}.json").read_text())
+        except (OSError, ValueError, RecursionError):
+            pid_info = None
+        if isinstance(pid_info, dict):
+            if not grok_socket and pid_info.get("grok_pinned") and isinstance(pid_info.get("grok_configured_socket"), str):
+                grok_socket = pid_info["grok_configured_socket"]
+            elif not grok_socket and isinstance(pid_info.get("grok_socket"), str) and "grok_pinned" not in pid_info:
+                grok_socket = pid_info["grok_socket"]
+            if isinstance(pid_info.get("cwd"), str) and pid_info["cwd"]:
+                grok_cwd = pid_info["cwd"]
+        sid = row["current_session_id"] or row["endpoint"] or ""
+        out["liveness_source"] = "grok AgentHostService/ListSessions (session status, not comprehension)"
+        try:
+            probe = GrokAdapter(sid, grok_cwd, grok_socket).probe()
+        except (AdapterError, SystemExit) as exc:
+            out["model_liveness"] = "unknown"
+            out["probe_error"] = str(exc)
+        else:
+            status = probe.get("status")
+            state_map = {
+                "AGENT_HOST_SESSION_STATUS_IDLE": "idle",
+                "AGENT_HOST_SESSION_STATUS_RUNNING": "running",
+                "AGENT_HOST_SESSION_STATUS_AWAITING_INPUT": "awaiting_input",
+            }
+            out["model_liveness"] = state_map.get(status, "unknown")
+            if status is not None:
+                out["session_status"] = status
+            if probe.get("socket"):
+                out["socket"] = probe["socket"]
     elif row["agent_type"] == "antigravity":
         from .adapters.antigravity import probe_antigravity_session, resolve_antigravity_rediscover
-        from .config import run_dir
 
         pinned_ls = bool((os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or "").strip())
         ls_address = os.environ.get("AGENT_BUS_ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_LS_ADDRESS")
@@ -389,6 +510,7 @@ OPENCODE_CLI = resolve_opencode_cli()
 __all__ = [
     "HEARTBEAT_EXPIRY",
     "OPENCODE_CLI",
+    "SESSION_SCOPED_AGENT_TYPES",
     "capabilities_info",
     "cmd_agents",
     "cmd_capabilities",
@@ -396,7 +518,10 @@ __all__ = [
     "cmd_heartbeat",
     "cmd_liveness",
     "cmd_register",
+    "find_session_conflict",
     "is_stale",
+    "normalize_session_id",
+    "require_unique_session",
     "resolve_opencode_cli",
     "sweep_agents",
 ]
