@@ -27,5 +27,6 @@ dist/
 
 # Packaged service state (source checkout)
 .agent-bus-notifier-*.lock
+.agent-bus-session-*.lock
 /run/
 /logs/

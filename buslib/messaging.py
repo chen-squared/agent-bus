@@ -19,7 +19,7 @@ from .db import (
 )
 from .groups import _group_require_member
 from .maintenance import _find_answer_for_ask, sweep_expired, sweep_nudges
-from .remote import _handoff_peer
+from .remote import _handoff_peer, mark_outbox_sent
 from .validation import validate_id
 
 def ensure_thread(conn: sqlite3.Connection, thread_id: str, created_by: str | None, participants: list[str]) -> None:
@@ -232,13 +232,16 @@ def _enqueue_outbox(
 def _handoff_outbox_now(
     conn: sqlite3.Connection, *, outbox_id: str, remote_peer: str
 ) -> dict[str, Any]:
-    outbox = conn.execute("SELECT payload FROM outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
+    outbox = conn.execute("SELECT message_id, payload FROM outbox WHERE outbox_id=?", (outbox_id,)).fetchone()
     peer = conn.execute("SELECT * FROM peers WHERE peer_name=?", (remote_peer,)).fetchone()
     ok, receipt = _handoff_peer(row_to_dict(peer), json.loads(outbox["payload"]), timeout=10)
-    conn.execute(
-        "UPDATE outbox SET status=?, receipt=?, attempts=attempts+1, last_error=?, updated_at=?, delivered_at=? WHERE outbox_id=?",
-        ("sent" if ok else "failed", receipt, None if ok else str(receipt)[:500], now(), now() if ok else None, outbox_id),
-    )
+    if ok:
+        mark_outbox_sent(conn, outbox_id, outbox["message_id"], receipt)
+    else:
+        conn.execute(
+            "UPDATE outbox SET status='failed', receipt=?, attempts=attempts+1, last_error=?, updated_at=?, delivered_at=NULL WHERE outbox_id=?",
+            (receipt, str(receipt)[:500], now(), outbox_id),
+        )
     return {"outbox_id": outbox_id, "handoff": "ok" if ok else "failed", "receipt": receipt}
 
 

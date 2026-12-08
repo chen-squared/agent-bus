@@ -14,7 +14,9 @@ from .db import connect, require_operator_auth, tx
 def sweep_expired(conn: sqlite3.Connection) -> tuple[int, int]:
     ts = now()
     cur = conn.execute(
-        "UPDATE messages SET status='expired' WHERE status IN ('queued','delivered') AND expires_at IS NOT NULL AND expires_at <= ?",
+        "UPDATE messages SET status='expired' WHERE status IN ('queued','delivered')"
+        " AND expires_at IS NOT NULL AND expires_at <= ?"
+        " AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=messages.message_id AND o.status='sent')",
         (ts,),
     )
     expired = cur.rowcount

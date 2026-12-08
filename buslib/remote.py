@@ -155,6 +155,29 @@ def _handoff_peer(peer, message_row: dict[str, Any], timeout: int = 10) -> tuple
     return True, payload.get("receipt_id") or payload.get("receipt")
 
 
+def mark_outbox_sent(
+    conn: sqlite3.Connection, outbox_id: str, message_id: str, receipt: str | None,
+) -> None:
+    """Record a peer-accepted outbox handoff and mark its local mirror acked.
+
+    Once accepted by the remote peer, downstream delivery and expiry belong to
+    the peer's bus. Leaving the sender-side `agent@peer` message row `queued`
+    caused `sweep_expired` to move already-relayed remote sends/answers into
+    the local DLQ as false-positive `expired` rows after TTL (e.g. 300s).
+    """
+    ts = now()
+    with tx(conn):
+        conn.execute(
+            "UPDATE outbox SET status='sent', attempts=attempts+1, receipt=?, last_error=NULL, updated_at=?, delivered_at=? WHERE outbox_id=?",
+            (receipt, ts, ts, outbox_id),
+        )
+        conn.execute(
+            "UPDATE messages SET status='acked', delivered_at=COALESCE(delivered_at, ?), acked_at=COALESCE(acked_at, ?) "
+            "WHERE message_id=? AND to_agent LIKE '%@%' AND status IN ('queued','delivered')",
+            (ts, ts, message_id),
+        )
+
+
 def sweep_outbox(conn: sqlite3.Connection, limit: int = 3, timeout: int = 3) -> tuple[int, int]:
     """Claim and retry a few outbox rows. Called by the notifier so
     store-and-forward does not depend on an operator remembering
@@ -194,10 +217,7 @@ def sweep_outbox(conn: sqlite3.Connection, limit: int = 3, timeout: int = 3) -> 
         except Exception as exc:
             ok, receipt = False, f"{type(exc).__name__}: {exc}"
         if ok:
-            conn.execute(
-                "UPDATE outbox SET status='sent', attempts=attempts+1, receipt=?, last_error=NULL, updated_at=?, delivered_at=? WHERE outbox_id=?",
-                (receipt, now(), now(), row["outbox_id"]),
-            )
+            mark_outbox_sent(conn, row["outbox_id"], row["message_id"], receipt)
             sent += 1
         else:
             new_attempts = int(row["attempts"]) + 1
@@ -207,7 +227,7 @@ def sweep_outbox(conn: sqlite3.Connection, limit: int = 3, timeout: int = 3) -> 
                 (status, new_attempts, str(receipt)[:500], now(), row["outbox_id"]),
             )
             failed += 1
-        conn.commit()
+            conn.commit()
     return sent, failed
 
 
@@ -240,10 +260,7 @@ def cmd_outbox_flush(args: argparse.Namespace) -> int:
         message_row = json.loads(row["payload"])
         ok, receipt = _handoff_peer(peer, message_row, timeout=args.timeout if args.timeout is not None else 10)
         if ok:
-            conn.execute(
-                "UPDATE outbox SET status='sent', attempts=attempts+1, receipt=?, updated_at=?, delivered_at=? WHERE outbox_id=?",
-                (receipt, now(), now(), row["outbox_id"]),
-            )
+            mark_outbox_sent(conn, row["outbox_id"], row["message_id"], receipt)
             flushed += 1
         else:
             conn.execute(
@@ -263,6 +280,7 @@ __all__ = [
     "cmd_peer_list",
     "cmd_peer_remove",
     "cmd_status",
+    "mark_outbox_sent",
     "mask_peer",
     "sweep_outbox",
 ]

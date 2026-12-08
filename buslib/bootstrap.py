@@ -182,7 +182,14 @@ def _find_notifier(agent_id: str) -> dict[str, Any] | None:
         if info.get("legacy"):
             info.setdefault("log", str(BUS_HOME / f"bus_agent_{agent_id}.log"))
         else:
-            info.setdefault("log", str(log_dir() / f"notifier-{agent_id}.log"))
+            try:
+                stored = json.loads(Path(info["pid_file"]).read_text())
+            except (OSError, ValueError):
+                stored = None
+            if isinstance(stored, dict) and "log" in stored:
+                info["log"] = stored["log"]
+            else:
+                info.setdefault("log", str(log_dir() / f"notifier-{agent_id}.log"))
     return info
 
 
@@ -484,11 +491,59 @@ def cmd_up(args: argparse.Namespace) -> int:
         raise SystemExit("error: --agent-id or AGENT_BUS_AGENT is required")
     ensure_home()
     validate_id("agent_id", args.agent_id)
-    adapter = args.adapter or (args.agent_type if args.agent_type in {"codex", "grok", "antigravity"} else "opencode")
-    if adapter not in {"opencode", "codex", "grok", "antigravity", "tmux", "command"}:
+    valid_adapters = {"opencode", "codex", "grok", "antigravity", "tmux", "command"}
+    existing_agent = None
+    if db_path().exists():
+        with contextlib.closing(connect()) as conn:
+            existing_agent = conn.execute(
+                "SELECT agent_type, current_session_id FROM agents WHERE agent_id=?",
+                (args.agent_id,),
+            ).fetchone()
+    reg_type = existing_agent["agent_type"] if existing_agent is not None else None
+    explicit_adapter = args.adapter
+    explicit_agent_type = args.agent_type
+
+    if explicit_adapter:
+        adapter = explicit_adapter
+    elif explicit_agent_type in valid_adapters:
+        adapter = explicit_agent_type
+    elif explicit_agent_type is not None:
+        raise SystemExit(
+            f"error: agent_type={explicit_agent_type!r} does not name a built-in adapter; "
+            "pass --adapter explicitly (for example --adapter command)"
+        )
+    elif reg_type is not None:
+        if reg_type in valid_adapters:
+            adapter = reg_type
+        else:
+            raise SystemExit(
+                f"error: agent {args.agent_id!r} is registered with agent_type={reg_type!r}; "
+                "pass --adapter explicitly (for example --adapter command)"
+            )
+    else:
+        adapter = "opencode"
+
+    if adapter not in valid_adapters:
         raise SystemExit(f"error: unknown adapter {adapter!r}; expected opencode, codex, grok, antigravity, tmux, or command")
+
+    if explicit_agent_type is not None:
+        resolved_agent_type = explicit_agent_type
+    elif reg_type is not None:
+        if adapter == reg_type:
+            resolved_agent_type = reg_type
+        elif adapter == "command" and reg_type not in {"opencode", "codex", "grok", "antigravity", "tmux"}:
+            # Preserve custom agent types (e.g. cursor, claude-code) running on the command adapter.
+            resolved_agent_type = reg_type
+        else:
+            raise SystemExit(
+                f"error: agent {args.agent_id!r} is already registered with agent_type={reg_type!r}, "
+                f"which conflicts with --adapter {adapter!r}; pass --agent-type {adapter} explicitly to change it"
+            )
+    else:
+        resolved_agent_type = _infer_agent_type(adapter)
+
     args.adapter = adapter
-    args.agent_type = args.agent_type or _infer_agent_type(adapter)
+    args.agent_type = resolved_agent_type
     args.cwd = str(Path(args.cwd or os.getcwd()).expanduser().resolve())
     if args.foreground and args.daemon:
         raise SystemExit("error: --foreground cannot be combined with --daemon")
@@ -506,13 +561,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     if adapter in {"opencode", "codex", "grok", "antigravity"} and not args.session_id:
         # A previous registration may already hold the binding. Check before
         # failing so `up` remains idempotent after a restart.
-        conn = connect()
-        row = conn.execute(
-            "SELECT current_session_id FROM agents WHERE agent_id=?", (args.agent_id,)
-        ).fetchone()
-        conn.close()
-        if row is not None and row["current_session_id"]:
-            args.session_id = row["current_session_id"]
+        if existing_agent is not None and existing_agent["current_session_id"]:
+            args.session_id = existing_agent["current_session_id"]
         else:
             raise SystemExit(
                 f"error: --session-id is required for the {adapter} adapter on first registration"
@@ -774,7 +824,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             "cwd": args.cwd,
             "pid": os.getpid(),
             "pid_file": str(_notifier_pid_path(args.agent_id)),
-            "log": "(foreground)",
+            "log": None,
             "command": " ".join(_notifier_argv(args)),
             "started_at": time.time(),
         }

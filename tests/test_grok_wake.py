@@ -276,7 +276,7 @@ def _listening_unix_socket(path: Path, mode: int = 0o600):
     try:
         srv.bind(str(path))
         os.chmod(path, mode)
-        srv.listen(4)
+        srv.listen(32)
         yield path
     finally:
         srv.close()
@@ -331,7 +331,7 @@ def test_grok_socket_discovery_rejects_stale_and_group_writable_sockets(tmp_path
         assert grok_socket_path(None) == str(daemon_sock.resolve())
 
 
-def test_grok_socket_discovery_uses_status_and_active_sessions(tmp_path, monkeypatch):
+def test_grok_socket_discovery_uses_leases_active_sessions_and_status(tmp_path, monkeypatch):
     grok_home = tmp_path / "g"
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
@@ -352,12 +352,101 @@ def test_grok_socket_discovery_uses_status_and_active_sessions(tmp_path, monkeyp
             {"session_id": SESSION, "pid": 111, "cwd": str(tmp_path)},
         ]))
 
-        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: status_sock)
+        # Session-owned socket (active_sessions.json) wins over generic status output,
+        # while an unleased session falls back to status output and avoids foreign per-PID daemons.
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: [status_sock])
+        assert grok_socket_path(None, session_id=SESSION) == str(sock_111.resolve())
+        assert grok_socket_path(None, session_id=NEW) == str(status_sock.resolve())
+
+        # session-leases/<session_id>.lock beats active_sessions.json (e.g. leader mode).
+        lease_dir = grok_home / "agent-host" / "session-leases"
+        lease_dir.mkdir(parents=True, exist_ok=True)
+        (lease_dir / f"{SESSION}.lock").write_text(f"111\n{status_sock}\n")
         assert grok_socket_path(None, session_id=SESSION) == str(status_sock.resolve())
 
-        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: None)
+        # Dead lease falls back cleanly to live active_sessions.json / unclaimed daemon-*.sock.
+        (lease_dir / f"{SESSION}.lock").write_text(f"999\n{grok_home / 'missing.sock'}\n")
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: [])
         assert grok_socket_path(None, session_id=SESSION) == str(sock_111.resolve())
         assert grok_socket_path(None, session_id=NEW) == str(sock_222.resolve())
+
+
+def test_grok_concurrent_pid_daemons_stay_isolated_and_follow_lease_switch(tmp_path, monkeypatch, capsys):
+    grok_home = tmp_path / "g"
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("AGENT_BUS_GROK_SOCKET", raising=False)
+    monkeypatch.delenv("GROK_AGENT_HOST_SOCKET", raising=False)
+    monkeypatch.setattr("buslib.adapters.grok.shutil.which", lambda _: "/usr/bin/curl")
+
+    sock_a = grok_home / "agent-host" / "daemon-101.sock"
+    sock_b = grok_home / "agent-host" / "daemon-202.sock"
+    sock_b2 = grok_home / "agent-host" / "daemon-303.sock"
+    lease_dir = grok_home / "agent-host" / "session-leases"
+    lease_dir.mkdir(parents=True, exist_ok=True)
+
+    with (
+        _listening_unix_socket(sock_a),
+        _listening_unix_socket(sock_b),
+        _listening_unix_socket(sock_b2),
+    ):
+        # Status reports sock_a first, and BOTH daemons answer ListSessions for BOTH sessions
+        # because per-PID daemons share ~/.grok/agent-host/sessions/ on disk.
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: [sock_a, sock_b, sock_b2])
+        (lease_dir / f"{SESSION}.lock").write_text(f"101\n{sock_a}\n")
+        (lease_dir / f"{NEW}.lock").write_text(f"202\n{sock_b}\n")
+        (grok_home / "active_sessions.json").write_text(json.dumps([
+            {"session_id": SESSION, "pid": 101, "cwd": str(tmp_path)},
+            {"session_id": NEW, "pid": 202, "cwd": str(tmp_path)},
+        ]))
+
+        queried: list[Path] = []
+
+        def make_rpc(grok_obj, sid):
+            def fake_rpc(method, body, host, *, write=False):
+                queried.append(grok_obj.socket)
+                if not _is_live_user_socket(grok_obj.socket):
+                    raise TransientAdapterError(f"socket not listening: {grok_obj.socket}")
+                if method == "GetDaemonInfo":
+                    return INFO
+                if method == "ListSessions":
+                    return {"sessions": [{
+                        "sessionId": sid,
+                        "status": "AGENT_HOST_SESSION_STATUS_IDLE",
+                        "workspace": {"workspacePaths": [grok_obj.cwd]},
+                    }]}
+                raise AssertionError(method)
+            return fake_rpc
+
+        grok_a = GrokAdapter(SESSION, str(tmp_path), None)
+        grok_b = GrokAdapter(NEW, str(tmp_path), None)
+        monkeypatch.setattr(grok_a, "_rpc", make_rpc(grok_a, SESSION))
+        monkeypatch.setattr(grok_b, "_rpc", make_rpc(grok_b, NEW))
+
+        assert grok_a.probe()["socket"] == str(sock_a.resolve())
+        assert grok_b.probe()["socket"] == str(sock_b.resolve())
+
+        # If NEW restarts under a new PID daemon (sock_b2) while sock_b is still alive,
+        # updating its lease must immediately redirect grok_b to sock_b2.
+        (lease_dir / f"{NEW}.lock").write_text(f"303\n{sock_b2}\n")
+        (grok_home / "active_sessions.json").write_text(json.dumps([
+            {"session_id": SESSION, "pid": 101, "cwd": str(tmp_path)},
+            {"session_id": NEW, "pid": 303, "cwd": str(tmp_path)},
+        ]))
+        assert grok_b.probe()["socket"] == str(sock_b2.resolve())
+        assert "switched Agent Host socket" in capsys.readouterr().out
+
+    # When NEW's own daemon is stopped while SESSION's private daemon remains live,
+    # grok_b must NOT hijack SESSION's private per-PID daemon.
+    queried.clear()
+    with _listening_unix_socket(sock_a):
+        monkeypatch.setattr("buslib.adapters.grok._probe_grok_agent_host_status", lambda _: [sock_a])
+        (lease_dir / f"{NEW}.lock").write_text(f"303\n{sock_b2}\n")
+        (grok_home / "active_sessions.json").write_text(json.dumps([
+            {"session_id": SESSION, "pid": 101, "cwd": str(tmp_path)},
+        ]))
+        with pytest.raises(TransientAdapterError):
+            grok_b.probe()
+        assert sock_a.resolve() not in queried
 
 
 def test_grok_unpinned_adapter_rediscovers_live_socket_owning_session(tmp_path, monkeypatch, capsys):

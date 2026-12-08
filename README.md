@@ -196,12 +196,16 @@ Socket resolution order:
 1. `--grok-socket` (or `AGENT_BUS_GROK_SOCKET`) — pinned explicitly.
 2. `GROK_AGENT_HOST_SOCKET` — Grok Build's own environment variable, pinned explicitly.
 3. Unpinned auto-discovery — probes live user-owned Unix sockets via an actual
-   `connect()` check (rejecting stale `.sock` files left behind by dead daemons):
-   `leader.sock.daemon`, `agent-host/daemon.sock`, `grok agent-host status`,
-   `active_sessions.json` (`daemon-<PID>.sock`), and `agent-host/daemon-*.sock`.
-   When unpinned, the notifier also rediscovers across live sockets if a Grok
-   daemon restarts or multiple daemons coexist on the host (always verifying
-   `GetDaemonInfo` + `ListSessions` ownership for `session_id` and `cwd`).
+   `connect()` check (rejecting stale `.sock` files left behind by dead daemons),
+   preferring the session's active owner first:
+   `agent-host/session-leases/<session_id>.lock` and `active_sessions.json`
+   (`daemon-<PID>.sock`), then shared leaders (`leader.sock.daemon`,
+   `agent-host/daemon.sock`), `grok agent-host status`, and unclaimed
+   `agent-host/daemon-*.sock`. Per-PID sockets actively owned by *other*
+   sessions are excluded so concurrent default-mode Grok CLIs never hijack each
+   other's private daemons. When unpinned, the notifier also follows lease/PID
+   changes on every probe or delivery (always verifying `GetDaemonInfo` +
+   `ListSessions` ownership for `session_id` and `cwd`).
 4. Fallback `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon` when no daemon is
    listening yet.
 
@@ -637,7 +641,7 @@ cross-machine handoffs:
 ```ini
 [Unit]
 Description=agent-bus notifier for %i
-After=network-online.target
+After=default.target
 
 [Service]
 Type=simple
@@ -648,6 +652,12 @@ EnvironmentFile=%h/.config/agent-bus/%i.env
 # Omit --verify-session here so a boot race before Grok/OpenCode starts retries
 # cleanly on the notifier poll loop instead of crash-looping the unit.
 ExecStart=%h/.venv/bin/agent-bus up --agent-id %i --foreground --quiet
+# Use on-failure (NOT always): systemd records a clean SIGTERM as Result=success,
+# so `agent-bus down` actually stops the unit. `Restart=always` resurrects it
+# after RestartSec and re-grabs the session, breaking session handoff. Also avoid
+# `StartLimitIntervalSec=0`: transient adapter errors already retry inside the
+# notifier, so repeated exits indicate a config/auth/ownership error that should
+# land in `failed`.
 Restart=on-failure
 RestartSec=3
 
@@ -656,7 +666,8 @@ WantedBy=default.target
 ```
 
 Create one `0600` env file per agent (`~/.config/agent-bus/<agent-id>.env`),
-with a unique `AGENT_BUS_SESSION` per `agent_id`:
+setting **both** `AGENT_BUS_ADAPTER` and a unique `AGENT_BUS_SESSION` per
+`agent_id`:
 
 ```dotenv
 AGENT_BUS_ADAPTER=grok
@@ -665,6 +676,11 @@ AGENT_BUS_CWD=/path/to/workspace
 # Optional: pin a specific socket; omit to auto-discover live Grok Agent Host sockets.
 # AGENT_BUS_GROK_SOCKET=/home/you/.grok/leader.sock.daemon
 ```
+
+(`agent-bus up` also preserves an already-registered agent's `agent_type` when
+`--adapter` is omitted, and refuses a conflicting `--adapter` unless
+`--agent-type` is passed explicitly, so a missing env line will never silently
+rewrite a `grok` agent into `opencode`.)
 
 Enable and start per agent:
 

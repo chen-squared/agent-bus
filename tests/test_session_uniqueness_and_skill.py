@@ -5,7 +5,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -230,3 +232,154 @@ def test_skill_harness_selection_autodetect_and_managed_dir_guard(tmp_path):
     assert launcher.is_file() and os.access(launcher, os.X_OK)
     ver = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, timeout=20)
     assert ver.returncode == 0 and ver.stdout.startswith("agent-bus ")
+
+
+def test_up_preserves_registered_agent_type_and_rejects_mismatched_adapter(tmp_path):
+    bus_home = tmp_path / "bus"
+    fake_sock = tmp_path / "missing.sock"
+    try:
+        reg = _cli("register", "--agent-id", "grok-x", "--agent-type", "grok", "--session-id", SID_1, bus_home=bus_home)
+        assert reg.returncode == 0, reg.stderr
+
+        # Omitting --adapter / --agent-type must reuse the registered grok type,
+        # never silently fall back to opencode or overwrite agents.agent_type.
+        up_default = _cli(
+            "up", "--agent-id", "grok-x", "--grok-socket", str(fake_sock), "--cwd", str(tmp_path),
+            "--poll", "0.2", "--heartbeat", "1", "--sweep", "60", "--outbox-flush", "0",
+            bus_home=bus_home,
+        )
+        assert up_default.returncode == 0, up_default.stderr
+        payload = json.loads(up_default.stdout)
+        assert payload["notifier"]["adapter"] == "grok"
+
+        agents = {a["agent_id"]: a for a in json.loads(_cli("agents", bus_home=bus_home).stdout)["agents"]}
+        assert agents["grok-x"]["agent_type"] == "grok"
+
+        _cli("down", "--agent-id", "grok-x", bus_home=bus_home)
+
+        # Passing a conflicting --adapter without explicit --agent-type must fail fast.
+        bad_switch = _cli(
+            "up", "--agent-id", "grok-x", "--adapter", "opencode", "--session-id", "ses_123",
+            bus_home=bus_home,
+        )
+        assert bad_switch.returncode != 0
+        assert "already registered with agent_type='grok'" in bad_switch.stderr
+        agents = {a["agent_id"]: a for a in json.loads(_cli("agents", bus_home=bus_home).stdout)["agents"]}
+        assert agents["grok-x"]["agent_type"] == "grok"
+
+        # Custom agent_type (cursor) without --adapter fails loudly rather than becoming opencode;
+        # restarting with --adapter command preserves agent_type='cursor'.
+        reg_cur = _cli("register", "--agent-id", "cur-x", "--agent-type", "cursor", bus_home=bus_home)
+        assert reg_cur.returncode == 0, reg_cur.stderr
+        no_adapter = _cli("up", "--agent-id", "cur-x", bus_home=bus_home)
+        assert no_adapter.returncode != 0
+        assert "registered with agent_type='cursor'" in no_adapter.stderr
+
+        up_cur = _cli(
+            "up", "--agent-id", "cur-x", "--adapter", "command", "--notify-cmd", "true",
+            "--poll", "0.2", "--heartbeat", "1", "--sweep", "60", "--outbox-flush", "0",
+            bus_home=bus_home,
+        )
+        assert up_cur.returncode == 0, up_cur.stderr
+        agents = {a["agent_id"]: a for a in json.loads(_cli("agents", bus_home=bus_home).stdout)["agents"]}
+        assert agents["cur-x"]["agent_type"] == "cursor"
+
+        # Switching a cursor agent to grok requires explicit --agent-type grok.
+        _cli("down", "--agent-id", "cur-x", bus_home=bus_home)
+        bad_migrate = _cli(
+            "up", "--agent-id", "cur-x", "--adapter", "grok", "--session-id", SID_2,
+            "--grok-socket", str(fake_sock), "--cwd", str(tmp_path),
+            bus_home=bus_home,
+        )
+        assert bad_migrate.returncode != 0
+        assert "already registered with agent_type='cursor'" in bad_migrate.stderr
+
+        ok_migrate = _cli(
+            "up", "--agent-id", "cur-x", "--adapter", "grok", "--agent-type", "grok",
+            "--session-id", SID_2, "--grok-socket", str(fake_sock), "--cwd", str(tmp_path),
+            "--poll", "0.2", "--heartbeat", "1", "--sweep", "60", "--outbox-flush", "0",
+            bus_home=bus_home,
+        )
+        assert ok_migrate.returncode == 0, ok_migrate.stderr
+        agents = {a["agent_id"]: a for a in json.loads(_cli("agents", bus_home=bus_home).stdout)["agents"]}
+        assert agents["cur-x"]["agent_type"] == "grok"
+
+        # Brand-new non-adapter --agent-type without --adapter must also fail loudly.
+        bad_new = _cli("up", "--agent-id", "cur-new", "--agent-type", "cursor", bus_home=bus_home)
+        assert bad_new.returncode != 0
+        assert "does not name a built-in adapter" in bad_new.stderr
+    finally:
+        for aid in ("grok-x", "cur-x", "cur-new"):
+            _cli("down", "--agent-id", aid, "--force", bus_home=bus_home)
+
+
+def test_remote_handoff_marks_local_mirror_acked_and_avoids_false_dlq_expiry(tmp_path):
+    class _PeerHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"ok": True, "receipt_id": "remote-rcpt-1"}).encode()
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _PeerHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    bus_home = tmp_path / "bus"
+    try:
+        assert _cli("register", "--agent-id", "alice", "--agent-type", "command", bus_home=bus_home).returncode == 0
+        assert _cli(
+            "peer", "add", "--agent-id", "alice", "--peer", "remote-ok",
+            "--base-url", f"http://127.0.0.1:{srv.server_address[1]}", "--token", "secret",
+            bus_home=bus_home,
+        ).returncode == 0
+        assert _cli(
+            "peer", "add", "--agent-id", "alice", "--peer", "remote-dead",
+            "--base-url", "http://127.0.0.1:1", "--token", "secret",
+            bus_home=bus_home,
+        ).returncode == 0
+
+        # Immediate handoff with --ttl 0 must mark local mirror acked so sweep does NOT file it in DLQ.
+        sent = _cli(
+            "send", "--from", "alice", "--to", "bob@remote-ok", "--text", "hello remote", "--ttl", "0",
+            bus_home=bus_home,
+        )
+        assert sent.returncode == 0, sent.stderr
+        sent_data = json.loads(sent.stdout)
+        assert sent_data["remote"]["handoff"] == "ok"
+        mid_ok = sent_data["message_id"]
+
+        # Legacy queued row whose outbox is already sent must also be skipped by sweep_expired.
+        conn = sqlite3.connect(str(bus_home / "bus.db"))
+        row_ok = conn.execute("SELECT status, delivered_at, acked_at FROM messages WHERE message_id=?", (mid_ok,)).fetchone()
+        assert row_ok[0] == "acked" and row_ok[1] is not None and row_ok[2] is not None, row_ok
+        conn.execute("UPDATE messages SET status='queued', acked_at=NULL WHERE message_id=?", (mid_ok,))
+        conn.commit()
+        conn.close()
+
+        sw1 = json.loads(_cli("sweep", bus_home=bus_home).stdout)
+        assert sw1["expired"] == 0, sw1
+        dlq1 = json.loads(_cli("dlq", "list", "--agent-id", "alice", bus_home=bus_home).stdout)
+        assert dlq1["count"] == 0, dlq1
+
+        # A genuinely failed handoff with expired TTL still expires into DLQ.
+        failed = _cli(
+            "send", "--from", "alice", "--to", "bob@remote-dead", "--text", "unreachable", "--ttl", "0",
+            bus_home=bus_home,
+        )
+        assert failed.returncode == 0, failed.stderr
+        mid_fail = json.loads(failed.stdout)["message_id"]
+        sw2 = json.loads(_cli("sweep", bus_home=bus_home).stdout)
+        assert sw2["expired"] == 1, sw2
+        dlq2 = json.loads(_cli("dlq", "list", "--agent-id", "alice", bus_home=bus_home).stdout)
+        assert [m["message_id"] for m in dlq2["messages"]] == [mid_fail]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

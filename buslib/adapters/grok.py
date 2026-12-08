@@ -22,6 +22,7 @@ _STATUS = "AGENT_HOST_SESSION_STATUS_"
 _DELIVERY = "AGENT_HOST_SEND_DELIVERY_"
 _REJECTIONS = {"invalid_argument", "out_of_range", "permission_denied", "unauthenticated", "unimplemented"}
 _LISTENING_RE = re.compile(r"listening at\s+(\S+)")
+_PID_SOCKET_RE = re.compile(r"^daemon-\d+\.sock$")
 
 
 def grok_session_id(value: str) -> str:
@@ -73,7 +74,7 @@ def _is_live_user_socket(path: Path, timeout: float = 0.5) -> bool:
         sock.close()
 
 
-def _probe_grok_agent_host_status(home: Path) -> Path | None:
+def _probe_grok_agent_host_status(home: Path) -> list[Path]:
     candidates: list[str] = []
     for rel in (home / "bin" / "grok", home / "bin" / "agent"):
         if rel.is_file() and os.access(rel, os.X_OK):
@@ -90,31 +91,51 @@ def _probe_grok_agent_host_status(home: Path) -> Path | None:
         except (OSError, subprocess.SubprocessError):
             continue
         output = f"{proc.stdout}\n{proc.stderr}"
-        match = _LISTENING_RE.search(output)
-        if match:
-            return Path(match.group(1)).expanduser().resolve()
-    return None
+        matches = _LISTENING_RE.findall(output)
+        if matches:
+            return [Path(m).expanduser().resolve() for m in matches]
+    return []
+
+
+def _read_active_sessions(home: Path) -> list[dict[str, Any]]:
+    active_file = home / "active_sessions.json"
+    try:
+        data = json.loads(active_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        if isinstance(data.get("sessions"), list):
+            return [item for item in data["sessions"] if isinstance(item, dict)]
+        return [
+            {"session_id": key, **value}
+            for key, value in data.items()
+            if isinstance(value, dict)
+        ]
+    return []
+
+
+def _session_lease_socket(home: Path, session_id: str | None) -> Path | None:
+    if not session_id:
+        return None
+    lease_file = home / "agent-host" / "session-leases" / f"{session_id}.lock"
+    try:
+        lines = lease_file.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if len(lines) < 2:
+        return None
+    raw = lines[1].strip()
+    if not raw:
+        return None
+    return Path(_normalize_socket_path(raw))
 
 
 def _active_session_socket(home: Path, session_id: str | None) -> Path | None:
     if not session_id:
         return None
-    active_file = home / "active_sessions.json"
-    try:
-        data = json.loads(active_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    entries: list[dict[str, Any]] = []
-    if isinstance(data, list):
-        entries = [item for item in data if isinstance(item, dict)]
-    elif isinstance(data, dict):
-        if isinstance(data.get("sessions"), list):
-            entries = [item for item in data["sessions"] if isinstance(item, dict)]
-        else:
-            for key, value in data.items():
-                if isinstance(value, dict):
-                    entries.append({"session_id": key, **value})
-    for entry in entries:
+    for entry in _read_active_sessions(home):
         sid = entry.get("session_id") or entry.get("sessionId")
         pid = entry.get("pid")
         if sid == session_id and isinstance(pid, int) and pid > 0:
@@ -122,26 +143,88 @@ def _active_session_socket(home: Path, session_id: str | None) -> Path | None:
     return None
 
 
+def _session_owned_sockets(home: Path, session_id: str | None) -> list[Path]:
+    if not session_id:
+        return []
+    owned: list[Path] = []
+    seen: set[str] = set()
+    for cand in (_session_lease_socket(home, session_id), _active_session_socket(home, session_id)):
+        if cand is None:
+            continue
+        resolved = cand.expanduser().resolve()
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            owned.append(resolved)
+    return owned
+
+
+def _foreign_pid_sockets(home: Path, session_id: str | None) -> set[Path]:
+    """Per-PID daemon-<PID>.sock sockets actively owned by other sessions.
+
+    Multiple default-mode Grok CLI processes share ~/.grok/agent-host/sessions/,
+    so every per-PID daemon answers ListSessions for every session on disk.
+    Excluding per-PID sockets explicitly claimed by other sessions prevents one
+    agent's notifier from attaching to or hijacking another session's private
+    daemon. Shared leader sockets are never excluded.
+    """
+    if not session_id:
+        return set()
+    owned = set(_session_owned_sockets(home, session_id))
+    foreign: set[Path] = set()
+    for entry in _read_active_sessions(home):
+        sid = entry.get("session_id") or entry.get("sessionId")
+        pid = entry.get("pid")
+        if sid and sid != session_id and isinstance(pid, int) and pid > 0:
+            cand = (home / "agent-host" / f"daemon-{pid}.sock").resolve()
+            if cand not in owned:
+                foreign.add(cand)
+    lease_dir = home / "agent-host" / "session-leases"
+    if lease_dir.is_dir():
+        for lease_file in lease_dir.glob("*.lock"):
+            if lease_file.stem == session_id:
+                continue
+            try:
+                lines = lease_file.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            if len(lines) < 2 or not lines[1].strip():
+                continue
+            cand = Path(_normalize_socket_path(lines[1]))
+            if _PID_SOCKET_RE.match(cand.name) and cand not in owned:
+                foreign.add(cand)
+    return foreign
+
+
 def _candidate_grok_sockets(
     *, session_id: str | None = None, grok_home: Path | None = None,
 ) -> list[Path]:
     home = (grok_home or _grok_home()).expanduser()
+    foreign = _foreign_pid_sockets(home, session_id)
     ordered: list[Path] = []
     seen: set[str] = set()
 
-    def add(path: Path | None) -> None:
+    def add(path: Path | None, *, allow_foreign: bool = False) -> None:
         if path is None:
             return
         resolved = path.expanduser().resolve()
+        if not allow_foreign and resolved in foreign:
+            return
         key = str(resolved)
         if key not in seen:
             seen.add(key)
             ordered.append(resolved)
 
-    add(home / "leader.sock.daemon")
-    add(home / "agent-host" / "daemon.sock")
-    add(_probe_grok_agent_host_status(home))
-    add(_active_session_socket(home, session_id))
+    for owned in _session_owned_sockets(home, session_id):
+        add(owned, allow_foreign=True)
+    add(home / "leader.sock.daemon", allow_foreign=True)
+    add(home / "agent-host" / "daemon.sock", allow_foreign=True)
+    probed = _probe_grok_agent_host_status(home)
+    if isinstance(probed, Path):
+        add(probed)
+    elif isinstance(probed, list):
+        for entry in probed:
+            add(entry)
     agent_host_dir = home / "agent-host"
     if agent_host_dir.is_dir():
         pid_socks: list[tuple[float, Path]] = []
@@ -281,26 +364,66 @@ class GrokAdapter:
         return host
 
     def _resolve_host_and_session(self) -> tuple[tuple[int, int], dict[str, Any]]:
-        try:
+        if self._pinned_socket:
             host = self._checked_host()
             return host, self._session(host)
-        except TransientAdapterError as initial_error:
-            if self._pinned_socket:
-                raise
-            original_socket = self.socket
-            for candidate in _live_grok_sockets(session_id=self.session_id):
-                if candidate == original_socket:
-                    continue
-                self.socket = candidate
-                try:
-                    host = self._checked_host()
-                    session = self._session(host)
-                except AdapterError:
-                    continue
+
+        home = _grok_home()
+        foreign = _foreign_pid_sockets(home, self.session_id)
+        original_socket = self.socket.expanduser().resolve()
+
+        tried: set[Path] = set()
+        first_transient: TransientAdapterError | None = None
+        first_permanent: AdapterError | None = None
+
+        def try_candidate(cand: Path) -> tuple[tuple[int, int], dict[str, Any]] | None:
+            nonlocal first_transient, first_permanent
+            resolved = cand.expanduser().resolve()
+            if resolved in tried:
+                return None
+            tried.add(resolved)
+            self.socket = resolved
+            try:
+                host = self._checked_host()
+                session = self._session(host)
+            except TransientAdapterError as exc:
+                if first_transient is None:
+                    first_transient = exc
+                return None
+            except AdapterError as exc:
+                if first_permanent is None:
+                    first_permanent = exc
+                return None
+            if resolved != original_socket:
                 print(f"[grok] switched Agent Host socket to {self.socket}", flush=True)
-                return host, session
-            self.socket = original_socket
-            raise initial_error
+            return host, session
+
+        # Fast path: prefer the socket currently owning this session (via
+        # session-leases or active_sessions.json) even when another live daemon
+        # would also answer ListSessions from the shared sessions/ directory.
+        for cand in _session_owned_sockets(home, self.session_id):
+            if _is_live_user_socket(cand):
+                found = try_candidate(cand)
+                if found is not None:
+                    return found
+
+        if original_socket not in foreign:
+            found = try_candidate(original_socket)
+            if found is not None:
+                return found
+
+        # Slow path: fall back across remaining live, non-foreign sockets.
+        for cand in _live_grok_sockets(session_id=self.session_id, grok_home=home):
+            found = try_candidate(cand)
+            if found is not None:
+                return found
+
+        self.socket = original_socket
+        if first_transient is not None:
+            raise first_transient
+        if first_permanent is not None:
+            raise first_permanent
+        raise TransientAdapterError(f"Grok Agent Host socket unavailable for session {self.session_id}")
 
     def probe(self) -> dict[str, Any]:
         _, session = self._resolve_host_and_session()

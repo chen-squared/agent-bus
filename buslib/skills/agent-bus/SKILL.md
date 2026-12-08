@@ -93,10 +93,13 @@ agent-bus up --agent-id dev-grok --adapter grok --session-id "$SID" \
 
 Socket resolution honors `--grok-socket` / `AGENT_BUS_GROK_SOCKET`, then
 `GROK_AGENT_HOST_SOCKET`, and otherwise auto-discovers a live user-owned socket
-via `connect()` across `${GROK_HOME:-$HOME/.grok}/leader.sock.daemon`
+via `connect()`, preferring the session's active owner first
+(`agent-host/session-leases/<session_id>.lock` and `active_sessions.json`), then
+`${GROK_HOME:-$HOME/.grok}/leader.sock.daemon`
 (`--leader --leader-socket ~/.grok/leader.sock`), `agent-host/daemon.sock`
-(`--leader` default), `grok agent-host status`, and `agent-host/daemon-<PID>.sock`
-(default `agent` mode), resolving the session/daemon model via
+(`--leader` default), `grok agent-host status`, and unclaimed
+`agent-host/daemon-<PID>.sock` (default `agent` mode), while avoiding per-PID
+daemons owned by other sessions and resolving the session/daemon model via
 `ResolveModel`/`ListModels`. For a session opened in Grok Build Desktop `3.33.23`
 Molten Agents Window, pass `--grok-socket ~/.grok/agent-host-daemon/daemon.sock`
 explicitly. Get `SID` from the workspace-scoped `ListSessions` query in the
