@@ -29,6 +29,7 @@ MESSAGE = {"message_id": "message-1", "to_agent": "demo", "from_agent": "sender"
 
 @pytest.fixture
 def adapter(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".grok"))
     monkeypatch.setattr("buslib.adapters.grok.shutil.which", lambda _: "/usr/bin/curl")
     grok = GrokAdapter(SESSION, str(tmp_path), str(tmp_path / "daemon.sock"))
     monkeypatch.setattr(grok, "_socket_identity", lambda: HOST)
@@ -498,4 +499,277 @@ def test_grok_pinned_adapter_does_not_switch_sockets(tmp_path, monkeypatch):
         with pytest.raises(TransientAdapterError, match="not found"):
             grok.probe()
         assert grok.socket == leader_sock.resolve()
+
+
+def _session_dir(tmp_path: Path, session_id: str = SESSION) -> Path:
+    d = tmp_path / ".grok" / "agent-host" / "sessions" / session_id
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def test_tui_session_model_and_effort_used_when_daemon_model_missing_or_polluted(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    (sdir / "grok-session-model").write_text("gpt-6.2-sol\n")
+    (sdir / "grok-session-effort").write_text("gpt-6.2-sol\nmax\n")
+    (tmp_path / ".grok" / "config.toml").write_text(
+        '[models]\ndefault = "gpt-6.2-sol[fast=false]"\ndefault_reasoning_effort = "max"\n'
+    )
+
+    base = {
+        "modelId": "gpt-6.2-sol",
+        "parameters": [
+            {"id": "context", "value": "272k"},
+            {"id": "reasoning", "value": "high"},
+            {"id": "fast", "value": "false"},
+        ],
+    }
+    resolved_max = {
+        "modelId": "gpt-6.2-sol",
+        "parameters": [
+            {"id": "context", "value": "272k"},
+            {"id": "reasoning", "value": "max"},
+            {"id": "fast", "value": "false"},
+        ],
+    }
+    # Daemon has polluted auto-smart (or missing requestedModel); TUI session files must win.
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, requestedModel={"modelId": "auto-smart", "parameters": [{"id": "optimize_for", "value": "balanced"}]}),
+        {"requestedModel": base},
+        {"requestedModel": resolved_max},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == [
+        "GetDaemonInfo", "ListSessions", "ResolveModel", "ResolveModel", "SendMessage", "ListSessions",
+    ]
+    assert rpc.call_args_list[2].args[1] == {"modelId": "gpt-6.2-sol"}
+    assert rpc.call_args_list[3].args[1] == {
+        "modelId": "gpt-6.2-sol",
+        "currentParameters": base["parameters"],
+        "changedParameters": [{"id": "reasoning", "value": "max"}],
+    }
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == resolved_max
+
+
+def test_tui_asked_model_overrides_stale_daemon_model(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    (sdir / "grok-asked-model").write_text("grok-4.7[context=256k,reasoning_effort=xhigh,fast=true]\n")
+    (sdir / "grok-session-model").write_text("grok-4.7\n")
+    (sdir / "grok-session-effort").write_text("grok-4.7\nxhigh\n")
+
+    base = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "256k"},
+            {"id": "reasoning_effort", "value": "high"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    resolved = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "256k"},
+            {"id": "reasoning_effort", "value": "xhigh"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, requestedModel={"modelId": "deepseek-v41-flash-1017", "parameters": [{"id": "reasoning_effort", "value": "max"}]}),
+        {"requestedModel": base},
+        {"requestedModel": resolved},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == [
+        "GetDaemonInfo", "ListSessions", "ResolveModel", "ResolveModel", "SendMessage", "ListSessions",
+    ]
+    assert rpc.call_args_list[3].args[1]["changedParameters"] == [{"id": "reasoning_effort", "value": "xhigh"}]
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == resolved
+
+
+def test_matching_daemon_model_and_effort_reused_without_extra_resolve(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    (sdir / "grok-session-model").write_text("grok-4.7\n")
+    (sdir / "grok-session-effort").write_text("grok-4.7\nxhigh\n")
+
+    current = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "500k"},
+            {"id": "reasoning_effort", "value": "xhigh"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, requestedModel=current),
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "SendMessage", "ListSessions"]
+    assert rpc.call_args_list[2].args[1]["requestedModel"] == current
+
+
+def test_matching_daemon_model_applies_changed_tui_effort_preserving_other_params(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    (sdir / "grok-session-model").write_text("grok-4.7\n")
+    (sdir / "grok-session-effort").write_text("grok-4.7\nxhigh\n")
+
+    current = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "500k"},
+            {"id": "reasoning_effort", "value": "high"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    updated = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "500k"},
+            {"id": "reasoning_effort", "value": "xhigh"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter, requestedModel=current),
+        {"requestedModel": updated},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == ["GetDaemonInfo", "ListSessions", "ResolveModel", "SendMessage", "ListSessions"]
+    assert rpc.call_args_list[2].args[1] == {
+        "modelId": "grok-4.7",
+        "currentParameters": current["parameters"],
+        "changedParameters": [{"id": "reasoning_effort", "value": "xhigh"}],
+    }
+    assert rpc.call_args_list[3].args[1]["requestedModel"] == updated
+
+
+def test_config_toml_default_used_before_list_models_and_survives_invalid_effort(adapter, tmp_path, monkeypatch):
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir(parents=True, exist_ok=True)
+    (grok_home / "config.toml").write_text(
+        '[models]\ndefault = "grok-4.7[fast=true]"\ndefault_reasoning_effort = "max"\n'
+    )
+
+    base = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "256k"},
+            {"id": "reasoning_effort", "value": "high"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        {"requestedModel": base},
+        AdapterError("Grok ResolveModel refused the request (invalid_argument)"),
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    # Never fell back to ListModels / auto-smart, and gracefully kept base grok-4.7 when effort=max was invalid.
+    assert [c.args[0] for c in rpc.call_args_list] == [
+        "GetDaemonInfo", "ListSessions", "ResolveModel", "ResolveModel", "SendMessage", "ListSessions",
+    ]
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == base
+
+
+def test_imported_session_model_used_when_tui_and_daemon_have_none(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    (sdir / "grok-imported-model").write_text(json.dumps({"model_id": "gemini-4-neon", "effort": "xhigh", "context_window": None}))
+
+    base = {
+        "modelId": "gemini-4-neon",
+        "parameters": [
+            {"id": "context", "value": "300k"},
+            {"id": "reasoning_effort", "value": "high"},
+        ],
+    }
+    resolved = {
+        "modelId": "gemini-4-neon",
+        "parameters": [
+            {"id": "context", "value": "300k"},
+            {"id": "reasoning_effort", "value": "xhigh"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        {"requestedModel": base},
+        {"requestedModel": resolved},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert [c.args[0] for c in rpc.call_args_list] == [
+        "GetDaemonInfo", "ListSessions", "ResolveModel", "ResolveModel", "SendMessage", "ListSessions",
+    ]
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == resolved
+
+
+def test_tui_effort_newer_than_asked_model_overrides_asked_effort(adapter, tmp_path, monkeypatch):
+    sdir = _session_dir(tmp_path)
+    asked = sdir / "grok-asked-model"
+    saved = sdir / "grok-session-model"
+    eff = sdir / "grok-session-effort"
+    asked.write_text("grok-4.7[context=256k,reasoning_effort=medium,fast=true]\n")
+    saved.write_text("grok-4.7\n")
+    eff.write_text("grok-4.7\nxhigh\n")
+    os.utime(asked, (1000, 1000))
+    os.utime(saved, (1000, 1000))
+    os.utime(eff, (2000, 2000))
+
+    base = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "256k"},
+            {"id": "reasoning_effort", "value": "high"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    resolved = {
+        "modelId": "grok-4.7",
+        "parameters": [
+            {"id": "context", "value": "256k"},
+            {"id": "reasoning_effort", "value": "xhigh"},
+            {"id": "fast", "value": "true"},
+        ],
+    }
+    rpc = Mock(side_effect=[
+        INFO,
+        session(adapter),
+        {"requestedModel": base},
+        {"requestedModel": resolved},
+        receipt("QUEUE", NEW),
+        session(adapter, "RUNNING", runningTurnId=NEW),
+    ])
+    monkeypatch.setattr(adapter, "_rpc", rpc)
+    adapter.inject(MESSAGE)
+
+    assert rpc.call_args_list[3].args[1]["changedParameters"] == [{"id": "reasoning_effort", "value": "xhigh"}]
+    assert rpc.call_args_list[4].args[1]["requestedModel"] == resolved
+
+
 

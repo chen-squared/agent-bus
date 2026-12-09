@@ -13,6 +13,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11
+    tomllib = None  # type: ignore[assignment]
+
 from .base import AdapterError, DeliveryUnknownError, TransientAdapterError
 from .wake import WakeBusCommand, format_wake_prompt
 
@@ -23,6 +28,8 @@ _DELIVERY = "AGENT_HOST_SEND_DELIVERY_"
 _REJECTIONS = {"invalid_argument", "out_of_range", "permission_denied", "unauthenticated", "unimplemented"}
 _LISTENING_RE = re.compile(r"listening at\s+(\S+)")
 _PID_SOCKET_RE = re.compile(r"^daemon-\d+\.sock$")
+_MODEL_SPEC_RE = re.compile(r"^([^\[\]]+?)(?:\[([^\[\]]*)\])?$")
+_EFFORT_PARAM_IDS = ("reasoning_effort", "reasoning", "effort")
 
 
 def grok_session_id(value: str) -> str:
@@ -34,6 +41,174 @@ def grok_session_id(value: str) -> str:
 
 def _grok_home() -> Path:
     return Path(os.environ.get("GROK_HOME") or Path.home() / ".grok").expanduser()
+
+
+def _parse_model_spec(raw: str) -> tuple[str, dict[str, str]]:
+    text = raw.strip()
+    if not text:
+        return "", {}
+    match = _MODEL_SPEC_RE.match(text)
+    if not match:
+        return text, {}
+    model_id = match.group(1).strip()
+    params: dict[str, str] = {}
+    bracket = match.group(2)
+    if bracket:
+        for part in bracket.split(","):
+            key, sep, val = part.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if sep and key and val:
+                params[key] = val
+    return model_id, params
+
+
+def _read_text_with_mtime(path: Path) -> tuple[str, int] | None:
+    try:
+        st = path.stat()
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    return text, st.st_mtime_ns
+
+
+def _read_grok_config_model(home: Path) -> tuple[str, dict[str, str], str | None]:
+    config_path = home / "config.toml"
+    try:
+        raw = config_path.read_text(encoding="utf-8")
+    except OSError:
+        return "", {}, None
+    models_section: dict[str, Any] = {}
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw)
+        except ValueError:
+            parsed = {}
+        if isinstance(parsed, dict) and isinstance(parsed.get("models"), dict):
+            models_section = parsed["models"]
+    else:  # pragma: no cover - Python < 3.11 fallback
+        in_models = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("["):
+                in_models = stripped == "[models]"
+                continue
+            if in_models and "=" in stripped:
+                key, _, val = stripped.partition("=")
+                val = val.split("#", 1)[0].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                    models_section[key.strip()] = val[1:-1]
+    default_raw = models_section.get("default")
+    model_id, params = _parse_model_spec(default_raw) if isinstance(default_raw, str) else ("", {})
+    effort_raw = models_section.get("default_reasoning_effort")
+    effort = effort_raw.strip() if isinstance(effort_raw, str) and effort_raw.strip() else None
+    return model_id, params, effort
+
+
+def _read_session_local_model(
+    home: Path, session_id: str,
+) -> tuple[str, dict[str, str], str | None, bool]:
+    """Read Grok TUI's per-session model selection from disk.
+
+    Grok TUI persists user-selected models in `grok-asked-model`,
+    `grok-session-model`, and `grok-session-effort` under the session folder,
+    while the Agent Host daemon only persists `requestedModel` in `data.sqlite`
+    after a turn actually runs. Migrated/resumed sessions or sessions whose
+    model was switched via `/model` without sending a turn yet therefore have
+    an empty or stale daemon `requestedModel`.
+    """
+    session_dir = home / "agent-host" / "sessions" / session_id
+    asked = _read_text_with_mtime(session_dir / "grok-asked-model")
+    saved = _read_text_with_mtime(session_dir / "grok-session-model")
+    effort_file = _read_text_with_mtime(session_dir / "grok-session-effort")
+
+    asked_id, asked_params = _parse_model_spec(asked[0].splitlines()[0]) if asked else ("", {})
+    saved_id, saved_params = _parse_model_spec(saved[0].splitlines()[0]) if saved else ("", {})
+
+    asked_mtime = asked[1] if asked else -1
+    saved_mtime = saved[1] if saved else -1
+
+    if asked_id and saved_id:
+        if asked_id == saved_id:
+            model_id = asked_id
+            params = {**saved_params, **asked_params}
+            from_asked = True
+        elif saved_mtime > asked_mtime:
+            model_id = saved_id
+            params = dict(saved_params)
+            from_asked = False
+        else:
+            model_id = asked_id
+            params = dict(asked_params)
+            from_asked = True
+    elif asked_id:
+        model_id = asked_id
+        params = dict(asked_params)
+        from_asked = True
+    elif saved_id:
+        model_id = saved_id
+        params = dict(saved_params)
+        from_asked = False
+    else:
+        return "", {}, None, False
+
+    effort: str | None = None
+    effort_mtime = -1
+    if effort_file:
+        lines = [line.strip() for line in effort_file[0].splitlines() if line.strip()]
+        if len(lines) >= 2:
+            eff_model_id, _ = _parse_model_spec(lines[0])
+            if eff_model_id == model_id:
+                effort = lines[1]
+                effort_mtime = effort_file[1]
+
+    if effort is not None:
+        explicit_effort_keys = [k for k in _EFFORT_PARAM_IDS if k in params]
+        if explicit_effort_keys:
+            if effort_mtime > asked_mtime:
+                for key in explicit_effort_keys:
+                    params[key] = effort
+            else:
+                effort = None
+
+    return model_id, params, effort, from_asked
+
+
+def _read_imported_session_model(home: Path, session_id: str) -> tuple[str, dict[str, str], str | None]:
+    path = home / "agent-host" / "sessions" / session_id / "grok-imported-model"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", {}, None
+    if not isinstance(data, dict):
+        return "", {}, None
+    raw_model = data.get("model_id") or data.get("modelId")
+    model_id, params = _parse_model_spec(raw_model) if isinstance(raw_model, str) else ("", {})
+    if not model_id:
+        return "", {}, None
+    ctx = data.get("context_window") or data.get("contextWindow")
+    if isinstance(ctx, str) and ctx.strip() and "context" not in params:
+        params["context"] = ctx.strip()
+    effort_raw = data.get("effort")
+    effort = effort_raw.strip() if isinstance(effort_raw, str) and effort_raw.strip() else None
+    return model_id, params, effort
+
+
+def _requested_model_params_map(requested: dict[str, Any]) -> dict[str, str]:
+    params: dict[str, str] = {}
+    entries = requested.get("parameters")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict):
+                key = entry.get("id")
+                val = entry.get("value")
+                if isinstance(key, str) and key and isinstance(val, str):
+                    params[key] = val
+    return params
 
 
 def _normalize_socket_path(value: str) -> str:
@@ -441,29 +616,148 @@ class GrokAdapter:
             raise DeliveryUnknownError(f"Grok queued turn {turn_id}; cancellation returned an unexpected response")
         return "accepted after turn changed"
 
-    def _resolve_model(self, model_id: str, host: tuple[int, int]) -> dict[str, Any]:
-        try:
-            resolved = self._rpc("ResolveModel", {"modelId": model_id}, host)
-        except TransientAdapterError as exc:
-            if "not_found" in str(exc):
+    def _resolve_model(
+        self,
+        model_id: str,
+        host: tuple[int, int],
+        *,
+        params: dict[str, str] | None = None,
+        effort: str | None = None,
+        current_parameters: list[dict[str, Any]] | None = None,
+        max_mode: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(current_parameters, list) and current_parameters:
+            base_requested: dict[str, Any] = {
+                "modelId": model_id,
+                "parameters": current_parameters,
+            }
+            if max_mode:
+                base_requested["maxMode"] = True
+        else:
+            try:
+                resolved = self._rpc("ResolveModel", {"modelId": model_id}, host)
+            except TransientAdapterError as exc:
+                if "not_found" in str(exc):
+                    return {"modelId": model_id}
+                raise
+            except AdapterError as exc:
+                if "(unimplemented)" in str(exc):
+                    return {"modelId": model_id}
+                raise
+            candidate = resolved.get("requestedModel")
+            if not (isinstance(candidate, dict) and isinstance(candidate.get("modelId"), str) and candidate["modelId"]):
                 return {"modelId": model_id}
-            raise
-        except AdapterError as exc:
-            if "(unimplemented)" in str(exc):
-                return {"modelId": model_id}
-            raise
-        requested = resolved.get("requestedModel")
-        if isinstance(requested, dict) and isinstance(requested.get("modelId"), str) and requested["modelId"]:
-            return {"requestedModel": requested}
-        return {"modelId": model_id}
+            base_requested = candidate
+
+        if not params and not effort:
+            return {"requestedModel": base_requested}
+
+        base_params = _requested_model_params_map(base_requested)
+        changes: dict[str, str] = {}
+        for key, val in (params or {}).items():
+            if base_params.get(key) != val:
+                changes[key] = val
+        if effort and not any(key in (params or {}) for key in _EFFORT_PARAM_IDS):
+            effort_key = next((eid for eid in _EFFORT_PARAM_IDS if eid in base_params), None)
+            if effort_key is not None and base_params.get(effort_key) != effort:
+                changes[effort_key] = effort
+        if not changes:
+            return {"requestedModel": base_requested}
+
+        def apply_changes(cur: dict[str, Any], delta: list[dict[str, str]]) -> dict[str, Any] | None:
+            body: dict[str, Any] = {"modelId": model_id, "changedParameters": delta}
+            cur_params = cur.get("parameters")
+            if isinstance(cur_params, list) and cur_params:
+                body["currentParameters"] = cur_params
+            if cur.get("maxMode") or max_mode:
+                body["maxMode"] = True
+            try:
+                res = self._rpc("ResolveModel", body, host)
+            except AdapterError as exc:
+                if "(invalid_argument)" in str(exc) or "(unimplemented)" in str(exc):
+                    return None
+                raise
+            except TransientAdapterError as exc:
+                if "not_found" in str(exc):
+                    return None
+                raise
+            rq = res.get("requestedModel")
+            if isinstance(rq, dict) and isinstance(rq.get("modelId"), str) and rq["modelId"]:
+                return rq
+            return None
+
+        delta_all = [{"id": key, "value": val} for key, val in changes.items()]
+        updated = apply_changes(base_requested, delta_all)
+        if updated is not None:
+            return {"requestedModel": updated}
+
+        cur_req = base_requested
+        if len(delta_all) > 1:
+            for item in delta_all:
+                step = apply_changes(cur_req, [item])
+                if step is not None:
+                    cur_req = step
+        return {"requestedModel": cur_req}
 
     def _send_model_fields(self, session: dict[str, Any], host: tuple[int, int]) -> dict[str, Any]:
-        requested = session.get("requestedModel")
-        if isinstance(requested, dict) and isinstance(requested.get("modelId"), str) and requested["modelId"]:
-            return {"requestedModel": requested}
+        home = _grok_home()
+        raw_requested = session.get("requestedModel")
+        daemon_req = (
+            raw_requested
+            if isinstance(raw_requested, dict)
+            and isinstance(raw_requested.get("modelId"), str)
+            and raw_requested["modelId"].strip()
+            else None
+        )
+        cfg_model, cfg_params, cfg_effort = _read_grok_config_model(home)
+
+        tui_model, tui_params, tui_effort, from_asked = _read_session_local_model(home, self.session_id)
+        if tui_model:
+            if daemon_req is not None and daemon_req["modelId"] == tui_model:
+                daemon_params = _requested_model_params_map(daemon_req)
+                has_explicit_effort = any(key in tui_params for key in _EFFORT_PARAM_IDS)
+                effort_key = next((eid for eid in _EFFORT_PARAM_IDS if eid in daemon_params), None)
+                params_match = all(daemon_params.get(key) == val for key, val in tui_params.items())
+                if tui_effort is None or has_explicit_effort:
+                    if params_match:
+                        return {"requestedModel": daemon_req}
+                    return self._resolve_model(
+                        tui_model,
+                        host,
+                        params=tui_params,
+                        current_parameters=daemon_req.get("parameters"),
+                        max_mode=bool(daemon_req.get("maxMode")),
+                    )
+                if effort_key is None:
+                    return self._resolve_model(tui_model, host, params=tui_params, effort=tui_effort)
+                if params_match and daemon_params.get(effort_key) == tui_effort:
+                    return {"requestedModel": daemon_req}
+                return self._resolve_model(
+                    tui_model,
+                    host,
+                    params=tui_params,
+                    effort=tui_effort,
+                    current_parameters=daemon_req.get("parameters"),
+                    max_mode=bool(daemon_req.get("maxMode")),
+                )
+
+            merged_params = {**cfg_params, **tui_params} if (not from_asked and cfg_model == tui_model) else dict(tui_params)
+            merged_effort = tui_effort if tui_effort is not None else (cfg_effort if cfg_model == tui_model else None)
+            return self._resolve_model(tui_model, host, params=merged_params, effort=merged_effort)
+
+        if daemon_req is not None:
+            return {"requestedModel": daemon_req}
         session_model = session.get("modelId")
         if isinstance(session_model, str) and session_model.strip():
             return self._resolve_model(session_model.strip(), host)
+
+        imp_model, imp_params, imp_effort = _read_imported_session_model(home, self.session_id)
+        if imp_model:
+            return self._resolve_model(imp_model, host, params=imp_params, effort=imp_effort)
+
+        if cfg_model:
+            return self._resolve_model(cfg_model, host, params=cfg_params, effort=cfg_effort)
+
         try:
             listed = self._rpc("ListModels", {}, host)
         except AdapterError as exc:
