@@ -233,6 +233,7 @@ def probe_wake_launcher_unit(root: Path) -> None:
                 "payload": PRIVATE_TEXT,
             },
         )
+        assert ask_prompt.splitlines()[0] == "[bus] sender -> receiver (ask)", ask_prompt
         assert PRIVATE_TEXT not in ask_prompt and ask_prompt.count(str(launcher_a)) == 1, ask_prompt
         assert "line-2 command prefix" in ask_prompt and "answer --thread-id <thread_id> --answer-to m-ask-1" in ask_prompt, ask_prompt
         assert "reply-m-ask-1" in ask_prompt, ask_prompt
@@ -244,15 +245,43 @@ def probe_wake_launcher_unit(root: Path) -> None:
             cmd,
             {
                 "to_agent": "receiver",
-                "from_agent": "sender",
+                "from_agent": "sender@peer",
                 "thread_id": "thr-1",
                 "message_id": "m-text-1",
                 "message_type": "text",
                 "payload": PRIVATE_TEXT,
             },
         )
+        assert text_prompt.splitlines()[0] == "[bus] sender@peer -> receiver", text_prompt
         assert PRIVATE_TEXT not in text_prompt and text_prompt.count(str(launcher_a)) == 1, text_prompt
         assert "line-2 command prefix" in text_prompt and "send" in text_prompt and "reply-m-text-1" in text_prompt, text_prompt
+
+        ans_prompt = format_wake_prompt(
+            cmd,
+            {
+                "to_agent": "receiver",
+                "from_agent": "sender",
+                "thread_id": "thr-1",
+                "message_id": "m-ans-1",
+                "message_type": "answer",
+                "payload": PRIVATE_TEXT,
+            },
+        )
+        assert ans_prompt.splitlines()[0] == "[bus] sender -> receiver (answer)", ans_prompt
+        assert len(ans_prompt.splitlines()) == 3, ans_prompt
+
+        anon_prompt = format_wake_prompt(
+            cmd,
+            {
+                "to_agent": "receiver",
+                "from_agent": "",
+                "thread_id": "thr-1",
+                "message_id": "m-anon-1",
+                "message_type": "text",
+                "payload": PRIVATE_TEXT,
+            },
+        )
+        assert anon_prompt.splitlines()[0] == "[bus] msg -> receiver", anon_prompt
 
         sys_prompt = format_wake_prompt(
             cmd,
@@ -265,6 +294,7 @@ def probe_wake_launcher_unit(root: Path) -> None:
                 "payload": PRIVATE_TEXT,
             },
         )
+        assert sys_prompt.splitlines()[0] == "[bus] system -> receiver", sys_prompt
         assert PRIVATE_TEXT not in sys_prompt and sys_prompt.count(str(launcher_a)) == 1, sys_prompt
         assert "--to system" not in sys_prompt, sys_prompt
 

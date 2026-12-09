@@ -68,6 +68,7 @@ def test_idle_send_and_workspace_scope(adapter, monkeypatch, capsys):
     assert rpc.call_args_list[2].kwargs == {"write": True}
     assert body["sessionId"] == SESSION
     assert body["requestedModel"] == {"modelId": "grok-4.7"}
+    assert body["text"].splitlines()[0] == "[bus] sender -> demo"
     assert "/tmp/test-bus message show --agent-id demo --message-id message-1" in body["text"]
     assert "body stays in bus" not in body["text"]
     assert str(uuid.UUID(body["messageId"])) == body["messageId"]

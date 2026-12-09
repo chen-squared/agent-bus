@@ -236,12 +236,16 @@ class WakeBusCommand:
         return self.inline_command()
 
 
+def _clean_label(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
 def format_wake_prompt(bus_command: list[str], message: dict[str, Any]) -> str:
     """Format a concise 3-line wake prompt with a single runnable command on line 2."""
     message_id = message["message_id"]
     agent_id = message["to_agent"]
     thread_id = message.get("thread_id") or ""
-    from_agent = message.get("from_agent") or ""
+    from_agent = _clean_label(message.get("from_agent"))
     message_type = message.get("message_type") or "text"
 
     group_id = message.get("_group_id") or (thread_id if message_id.startswith("group-digest-") else "")
@@ -264,14 +268,18 @@ def format_wake_prompt(bus_command: list[str], message: dict[str, Any]) -> str:
         header = f"[bus] system -> {agent_id}"
         hint = "Handle this system notice once."
     elif message_type == "ask":
-        header = f"[bus] ask -> {agent_id}"
+        header = f"[bus] {from_agent} -> {agent_id} (ask)" if from_agent else f"[bus] ask -> {agent_id}"
         hint = (
             "Handle once; reply over bus (not chat-only) with line-2 command prefix: "
             f"`answer --thread-id <thread_id> --answer-to {shlex.quote(message_id)} "
             f"--idempotency-key {shlex.quote(f'reply-{message_id}')}`."
         )
     else:
-        header = f"[bus] msg -> {agent_id}"
+        if from_agent:
+            suffix = " (answer)" if message_type == "answer" else ""
+            header = f"[bus] {from_agent} -> {agent_id}{suffix}"
+        else:
+            header = f"[bus] {'answer' if message_type == 'answer' else 'msg'} -> {agent_id}"
         hint = (
             "Handle once; if replying over bus, use line-2 command prefix "
             f"(`send`, or `answer` with `--thread-id`/`--answer-to` if ask; "
