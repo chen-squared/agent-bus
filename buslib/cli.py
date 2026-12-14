@@ -65,7 +65,7 @@ def main() -> int:
     p.add_argument("--notify-cmd", default=os.environ.get("AGENT_NOTIFY_CMD"))
     p.add_argument("--allow-unsafe-text", action="store_true", default=os.environ.get("AGENT_BUS_ALLOW_UNSAFE_TEXT") == "1")
     p.add_argument("--cli", default=None, help="OpenCode or Antigravity agentapi CLI path (default: autodetect)")
-    p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="Codex app-server endpoint on the recipient's host (default: local Codex)")
+    p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="select desktop (Agent Viewer), unix:///path, or a WebSocket URL (default: local Codex daemon)")
     p.add_argument(
         "--grok-socket",
         default=os.environ.get("AGENT_BUS_GROK_SOCKET"),
@@ -94,7 +94,7 @@ def main() -> int:
     p.add_argument("--bind", default=os.environ.get("AGENT_BUS_DAEMON_BIND", "127.0.0.1"))
     p.add_argument("--foreground", action="store_true", help="run the notifier in this process")
     p.add_argument("--force", action="store_true", help="replace an already running notifier; when an agent runs this from inside its own bus turn it also kills the notifier delivering that turn, so prefer an external shell")
-    p.add_argument("--verify-session", action="store_true", help="fail before starting if the OpenCode, Grok or Antigravity session probe fails")
+    p.add_argument("--verify-session", action="store_true", help="verify the session before startup or replacement. Codex requires a loaded idle or active thread")
     p.add_argument("--quiet", action="store_true", help="print only the short agent-facing JSON summary")
     p.set_defaults(func=cmd_up)
 
@@ -133,9 +133,10 @@ def main() -> int:
 
     p = sub.add_parser("codex", help="Codex integration helpers")
     codex_sub = p.add_subparsers(dest="codex_command", required=True, parser_class=BusArgumentParser)
-    desktop = codex_sub.add_parser("desktop", help="open an existing macOS Desktop chat on the shared App Server")
+    desktop = codex_sub.add_parser("desktop", help="open a macOS Desktop chat via the default daemon or an Agent Viewer checkout")
     desktop.add_argument("--session-id", help="existing Codex thread UUID (default: CODEX_THREAD_ID)")
     desktop.add_argument("--cli", help="Codex CLI path (default: the Desktop bundle, then PATH)")
+    desktop.add_argument("--agent-viewer", metavar="DIR", help="launch Desktop as the host using this Agent Viewer checkout, without starting a Codex daemon")
     desktop.set_defaults(func=cmd_codex_desktop)
 
     p = sub.add_parser("register", help="register or update agent")

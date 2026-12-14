@@ -240,7 +240,8 @@ def main(*, on_start: Callable[[], None] | None = None) -> int:
         help="allow {text} interpolation into the shell notify template (unsafe)",
     )
     parser.add_argument("--cli", default=os.environ.get("AGENT_BUS_CLI"))
-    parser.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"))
+    parser.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"),
+                        help="desktop for Agent Viewer, unix:///path, or a WebSocket URL (default: local daemon)")
     parser.add_argument("--grok-socket", default=os.environ.get("AGENT_BUS_GROK_SOCKET"))
     parser.add_argument("--antigravity-ls-address", default=None)
     parser.add_argument("--antigravity-rediscover", action=argparse.BooleanOptionalAction, default=None)

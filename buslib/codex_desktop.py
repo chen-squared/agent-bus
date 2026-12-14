@@ -7,18 +7,21 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from .adapters.base import AdapterError
-from .adapters.codex import codex_thread_id
+from .adapters.codex import codex_thread_id, desktop_socket_path
 
 
 APP_ID = "com.openai.codex"
 BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
 
-def _run(argv: list[str], action: str, *, timeout: float) -> str:
+def _run(
+    argv: list[str], action: str, *, timeout: float, cwd: Path | None = None, env: dict[str, str] | None = None,
+) -> str:
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=timeout)
+        result = subprocess.run(argv, capture_output=True, text=True, check=True, timeout=timeout, cwd=cwd, env=env)
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()
         raise SystemExit(f"error: {action}: {detail}") from None
@@ -54,6 +57,31 @@ def cmd_codex_desktop(args: argparse.Namespace) -> int:
         if exc.name and exc.name.split(".")[0] == "websockets":
             raise SystemExit("error: install the agent-bus dependencies to enable Codex Desktop launch") from None
         raise
+
+    if args.agent_viewer is not None:
+        # Delegate to the same launcher as the web gateway. Only the user-supplied
+        # checkout is used. A failed launch must not start a different writer.
+        checkout = Path(args.agent_viewer).expanduser().resolve()
+        if not (checkout / "agent_viewer" / "codex_desktop.py").is_file():
+            raise SystemExit("error: --agent-viewer must point to a checkout with the codex-desktop launcher")
+        socket_path = desktop_socket_path()
+        command = [sys.executable, "-B", "-m", "agent_viewer", "codex-desktop"]
+        if args.cli:
+            cli = shutil.which(args.cli)
+            if cli is None:
+                raise SystemExit("error: Codex CLI unavailable. Pass --cli /path/to/codex.")
+            command += ["--cli", str(Path(cli).absolute())]
+        _run(command, "could not launch Desktop via Agent Viewer", timeout=50, cwd=checkout,
+             env={**os.environ, "CODEX_HOME": str(socket_path.parents[1])})
+        try:
+            # A deep link can show the history without loading the thread.
+            wait_for_thread(thread_id, socket_path, resume=True)
+        except AdapterError as exc:
+            raise SystemExit(f"error: {exc}") from None
+        _run(["/usr/bin/open", "-b", APP_ID, "-u", f"codex://threads/{thread_id}"],
+             "could not open the chat in Desktop", timeout=10)
+        print(f"Opening Codex thread {thread_id} on {socket_path}. Use --codex-remote desktop with agent-bus up.")
+        return 0
 
     socket_path = default_socket_path().absolute()
     # Desktop's ws+unix client uses the URL pathname as-is for the socket path.

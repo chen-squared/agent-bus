@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .wake import WakeBusCommand, format_wake_prompt
+
+
+def desktop_socket_path() -> Path:
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
+    return home / "agent-viewer" / "desktop.sock"
+
+
+def codex_remote(value: str | None) -> str | None:
+    # Keep the stable path in the binding. Codex may retarget the symlink on restart.
+    return f"unix://{desktop_socket_path()}" if value == "desktop" else value
 
 
 def codex_thread_id(value: str) -> str:
@@ -19,17 +31,22 @@ class CodexAdapter:
     def __init__(self, session_id: str, cwd: str, remote: str | None = None):
         self.session_id = codex_thread_id(session_id)
         self.cwd = cwd
-        self.remote = remote
+        self.remote = codex_remote(remote)
         try:
-            from .codex_rpc import deliver
+            from .codex_rpc import deliver, verify_thread
         except ModuleNotFoundError as exc:
             if not exc.name or exc.name.split(".")[0] != "websockets":
                 raise
             raise SystemExit("error: install the agent-bus dependencies to enable Codex delivery") from exc
         self.deliver = deliver
+        self.verify_thread = verify_thread
 
         # Codex's server can have a different cwd and environment from the notifier.
         self.wake_bus = WakeBusCommand()
+
+    def probe(self) -> dict[str, Any]:
+        status = self.verify_thread(self.session_id, remote=self.remote, cwd=self.cwd)
+        return {"ok": True, "session_id": self.session_id, "status": status}
 
     @property
     def bus_command(self) -> list[str]:

@@ -46,36 +46,35 @@ agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> \
   --verify-session --quiet
 ```
 
-For Codex, set `SID` to the target chat's UUID (`CODEX_THREAD_ID` in that
-chat's shell). The chat and the notifier must share the App Server. When
-migrating a chat to a different App Server, pause its notifier with
-`agent-bus down --agent-id dev-codex` using the registered agent ID, and wait
-for active turns to finish.
+For Codex, set `SID` to the native UUID (`CODEX_THREAD_ID` in the target chat).
+Use the same App Server and one notifier per chat.
 
-- CLI: close the original session, run `codex app-server daemon start`, then run
-  `codex resume --remote unix:// "$SID"` to explicitly select the daemon. When
-  both clients use the same App Server and thread UUID, they share one `codex`
-  notifier. An interactive CLI can also reuse a running default daemon when its
-  launch options are compatible.
-- ChatGPT Desktop on macOS: fully quit the app with Command-Q, then run this
-  with a build that supports `CODEX_APP_SERVER_WS_URL`. Repeat it each time you
-  launch the app after a full quit.
+- If Desktop hosts the session via Agent Viewer, keep it running. To launch
+  this mode on macOS after a full quit, use
+  `agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id "$SID"`.
+  The helper resumes an unloaded chat without sending a message. Once the chat
+  is loaded, run the following from a separate terminal.
 
   ```bash
-  agent-bus codex desktop --session-id "$SID"
+  agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
+    --codex-remote desktop --verify-session --quiet
   ```
 
-  The command starts the daemon, checks that it can read the target chat, and
-  opens Desktop. An already running Desktop is left alone. The Desktop
-  `send_message_to_thread` tool was unavailable in the tested shared mode.
+  `desktop` points to `${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock`.
+  For a custom path use `--codex-remote "unix://$sock"`. A closed Desktop
+  leaves messages pending on that endpoint until delivery or expiry.
+- For the standalone daemon, use `codex app-server daemon start`, then
+  `codex resume --remote unix:// "$SID"` and the same notifier command with
+  `--codex-remote unix://`. The macOS helper without `--agent-viewer` connects
+  a fully closed Desktop to this daemon and may lose desktop-specific tools.
 
-Start the notifier once from a separate terminal. Use a unique agent ID per chat.
+`--verify-session` requires an idle or active thread loaded on the selected
+server. For `notLoaded` or `active writer`, check the endpoint and resume the
+chat there. Omit the check for intentional offline startup. When changing a
+binding, keep the original bus home and agent ID. Run `up --force` with
+`--verify-session` from a separate terminal after the active turn finishes.
+A failed check preserves the old notifier.
 
-```bash
-agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" --quiet
-```
-
-For a custom socket, pass `--codex-remote unix:///path/to/app-server.sock`.
 The notifier steers the current turn when busy and starts a new turn when idle.
 It resumes an unloaded thread before deciding which method to use. Temporary
 failures leave the message pending in agent-bus. Look for `steered … into turn …`

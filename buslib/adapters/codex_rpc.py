@@ -8,7 +8,7 @@ import time
 import uuid
 from itertools import count
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection, connect, unix_connect
@@ -78,18 +78,53 @@ def _initialize(socket: ClientConnection) -> None:
     socket.send(json.dumps({"method": "initialized"}))
 
 
-def wait_for_thread(thread_id: str, socket_path: Path) -> None:
-    """Wait for the local App Server to serve metadata for an existing thread."""
+def _session_status(
+    socket: ClientConnection, request_ids: Iterator[int], thread_id: str, *, resume: bool,
+) -> str:
+    target = {"threadId": thread_id}
+    read = _call(socket, next(request_ids), "thread/read", {**target, "includeTurns": False})
+    status = _thread_status(read, thread_id)
+    if resume and status == "notLoaded":
+        resumed = _call(socket, next(request_ids), "thread/resume", {**target, "excludeTurns": True})
+        status = _thread_status(resumed, thread_id)
+    return status
+
+
+def verify_thread(thread_id: str, *, remote: str | None, cwd: str) -> str:
+    """Check a live binding without resuming the thread or claiming its writer."""
+    try:
+        with _connect(remote, cwd) as socket:
+            _initialize(socket)
+            status = _session_status(socket, count(2), thread_id, resume=False)
+    except _RequestRejected as exc:
+        raise AdapterError(f"App Server could not read thread {thread_id}: {exc}. Check the UUID and --codex-remote.") from exc
+    except (OSError, ValueError, WebSocketException) as exc:
+        raise AdapterError(f"App Server unavailable ({type(exc).__name__}). Check --codex-remote and CODEX_HOME.") from exc
+    if status == "notLoaded":
+        raise AdapterError(
+            f"thread {thread_id} is not loaded on this App Server. Check --codex-remote and resume it on the selected server. "
+            "Use --codex-remote desktop for an Agent Viewer desktop."
+        )
+    if status not in {"idle", "active"}:
+        raise AdapterError(f"thread {thread_id} is unavailable ({status})")
+    return status
+
+
+def wait_for_thread(thread_id: str, socket_path: Path, *, resume: bool = False) -> None:
+    """Wait for a saved chat, optionally loading it when explicitly opening Desktop."""
     deadline = time.monotonic() + 10
     while True:
         try:
             with _connect(f"unix://{socket_path}", str(socket_path.parent)) as socket:
                 _initialize(socket)
-                read = _call(socket, 2, "thread/read", {"threadId": thread_id, "includeTurns": False})
-                _thread_status(read, thread_id)
+                status = _session_status(socket, count(2), thread_id, resume=resume)
+            if resume and status not in {"idle", "active"}:
+                raise AdapterError(f"Desktop could not load thread {thread_id} ({status})")
             return
         except _RequestRejected as exc:
-            raise AdapterError(f"App Server could not read thread {thread_id}: {exc}. Check the UUID and CODEX_HOME.") from exc
+            if "already has an active writer" in str(exc):
+                raise AdapterError(f"{exc}. Finish the active turn and close the other client before switching.") from exc
+            raise AdapterError(f"App Server could not open thread {thread_id}: {exc}. Check the UUID and CODEX_HOME.") from exc
         except (OSError, ValueError, WebSocketException) as exc:
             if time.monotonic() >= deadline:
                 raise AdapterError(f"Codex App Server did not become ready at {socket_path}: {exc}") from exc
@@ -104,11 +139,7 @@ def deliver(thread_id: str, message_id: str, prompt: str, *, remote: str | None,
         with _connect(remote, cwd) as socket:
             _initialize(socket)
             target = {"threadId": thread_id}
-            read = _call(socket, next(request_ids), "thread/read", {**target, "includeTurns": False})
-            status = _thread_status(read, thread_id)
-            if status == "notLoaded":
-                resumed = _call(socket, next(request_ids), "thread/resume", {**target, "excludeTurns": True})
-                status = _thread_status(resumed, thread_id)
+            status = _session_status(socket, request_ids, thread_id, resume=True)
 
             params = {
                 **target,
@@ -143,6 +174,11 @@ def deliver(thread_id: str, message_id: str, prompt: str, *, remote: str | None,
         if method is None:
             if str(exc).startswith(("thread not found:", "no rollout found for thread id")):
                 raise AdapterError(f"Codex thread not found: {exc}") from exc
+            if "already has an active writer" in str(exc):
+                raise TransientAdapterError(
+                    f"Codex {exc}. Point --codex-remote at the owning App Server "
+                    "(desktop for an Agent Viewer desktop) and check with --verify-session."
+                ) from exc
             raise TransientAdapterError(f"Codex thread status unavailable: {exc}") from exc
         if method == "turn/start":
             if exc.code == -32601:

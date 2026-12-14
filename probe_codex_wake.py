@@ -79,6 +79,9 @@ def probe_delivery() -> None:
         ([read_active, active_history, steer], None),
         ([read_idle, start], None),
         ([read_unloaded, ("thread/resume", {"result": thread_state("idle")}), start], None),
+        ([read_unloaded, ("thread/resume", {"error": {
+            "code": -32600, "message": f"thread {THREAD} already has an active writer",
+        }})], TransientAdapterError),
         ([read_unloaded, ("thread/resume", {"result": thread_state("active")}), active_history, steer], None),
         ([read_active, ("thread/turns/list", {"result": {"data": []}})], TransientAdapterError),
         ([("thread/read", missing_thread)], AdapterError),
@@ -429,7 +432,7 @@ def probe_desktop(root: Path) -> None:
         (["false", "", "true"], [check, start, check], thread_read, "is already running"),
         (["false", ""], [check, start], not_found, "Check the UUID and CODEX_HOME"),
     ]
-    args = argparse.Namespace(session_id=None, cli=None)
+    args = argparse.Namespace(session_id=None, cli=None, agent_viewer=None)
     env = {"CODEX_HOME": str(codex_home), "CODEX_THREAD_ID": THREAD}
     for results, commands, reply, error in cases:
         server = Server([reply])
@@ -454,18 +457,65 @@ def probe_desktop(root: Path) -> None:
         else:
             connect.assert_not_called()
 
+    checkout = root / "agent viewer"
+    module = checkout / "agent_viewer"
+    module.mkdir(parents=True)
+    (module / "codex_desktop.py").touch()
+    args.agent_viewer = str(checkout)
+    shared = codex_home / "agent-viewer" / "desktop.sock"
+    server = Server([thread_read, ("thread/resume", {"result": thread_state("idle")})])
+    with (
+        patch("buslib.codex_desktop.sys.platform", "darwin"),
+        patch.dict(os.environ, env),
+        patch("buslib.codex_desktop._run") as run_cmd,
+        patch("buslib.adapters.codex_rpc._connect", return_value=server) as connect,
+    ):
+        assert cmd_codex_desktop(args) == 0
+    launch_viewer, open_thread = run_cmd.call_args_list
+    assert launch_viewer.args[0] == [sys.executable, "-B", "-m", "agent_viewer", "codex-desktop"]
+    assert launch_viewer.kwargs["cwd"] == checkout.resolve()
+    assert launch_viewer.kwargs["env"]["CODEX_HOME"] == str(codex_home)
+    connect.assert_called_once_with(f"unix://{shared}", str(shared.parent))
+    assert [r["method"] for r in server.requests] == ["initialize", "initialized", "thread/read", "thread/resume"]
+    assert server.requests[-1]["params"] == {"threadId": THREAD, "excludeTurns": True}
+    assert open_thread.args[0] == ["/usr/bin/open", "-b", "com.openai.codex", "-u", f"codex://threads/{THREAD}"]
+
+
+def probe_verified_desktop(root: Path) -> None:
+    home = root / "codex home"
+    remote = f"unix://{home}/agent-viewer/desktop.sock"
+    with patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+        adapter = CodexAdapter(THREAD, str(root), "desktop")
+        assert adapter.remote == remote
+        for state in ("notLoaded", "idle", "active"):
+            server = Server([("thread/read", {"result": thread_state(state)})])
+            with patch("buslib.adapters.codex_rpc._connect", return_value=server) as connect:
+                try:
+                    result = adapter.probe()
+                except AdapterError as exc:
+                    assert state == "notLoaded" and "not loaded" in str(exc), exc
+                else:
+                    assert state != "notLoaded"
+                    assert result == {"ok": True, "session_id": THREAD, "status": state}
+            connect.assert_called_once_with(remote, str(root))
+            assert [r["method"] for r in server.requests] == ["initialize", "initialized", "thread/read"]
+            assert server.requests[-1]["params"] == {"threadId": THREAD, "includeTurns": False}
+
 
 def run(root: Path) -> None:
     bus_home = root / "bus home"
     target_cwd = root / "target project"
     target_cwd.mkdir()
     relative_db = Path("custom bus db") / "messages.sqlite"
-    socket_path = root / "app-server.sock"
+    codex_home = root / "codex"
+    socket_path = codex_home / "agent-viewer" / "desktop.sock"
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
     remote = f"unix://{socket_path}"
     starts = []
     env = {
         **{key: value for key, value in os.environ.items() if not key.startswith("AGENT_BUS_")},
         "AGENT_BUS_HOME": str(bus_home),
+        "CODEX_HOME": str(codex_home),
         "AGENT_BUS_DB": str(relative_db),
         "AGENT_BUS_TOKEN_DIR": "custom tokens",
         "PYTHONPATH": str(HERE),
@@ -494,12 +544,18 @@ def run(root: Path) -> None:
     run_cli("register", "--agent-id", "sender", "--agent-type", "command")
     start = [
         "up", "--agent-id", "receiver", "--agent-type", "codex", "--session-id", THREAD,
-        "--codex-remote", remote, "--cwd", target_cwd.name, "--poll", "0.05", "--outbox-flush", "0",
+        "--codex-remote", "desktop", "--cwd", target_cwd.name, "--poll", "0.05", "--outbox-flush", "0",
     ]
     try:
         result = json.loads(run_cli(*start).stdout)
         notifier_log = Path(result["notifier"]["log"])
-        assert json.loads(run_cli(*start).stdout)["already_running"]
+        assert result["notifier"]["codex_remote"] == remote
+        explicit = [remote if arg == "desktop" else arg for arg in start]
+        assert json.loads(run_cli(*explicit).stdout)["already_running"]
+        failed = run_cli(*start, "--verify-session", "--force", check=False)
+        assert failed.returncode and "Codex session verification failed" in failed.stderr
+        kept = json.loads(run_cli(*start).stdout)
+        assert kept["already_running"] and kept["notifier"]["pid"] == result["notifier"]["pid"]
         different = ["11111111-1111-1111-1111-111111111111" if arg == THREAD else arg for arg in start]
         mismatch = run_cli(*different, check=False)
         assert mismatch.returncode and "different notifier binding" in mismatch.stderr, mismatch.stderr
@@ -534,6 +590,11 @@ def run(root: Path) -> None:
             worker.start()
             try:
                 wait_for_message(lambda row: row[0] == "acked")
+                env["AGENT_BUS_CODEX_REMOTE"] = "desktop"
+                verified = json.loads(run_cli(
+                    "up", "--agent-id", "receiver", "--adapter", "codex", "--verify-session", "--quiet",
+                ).stdout)
+                assert verified["already_running"] and verified["session_probe"]["status"] == "idle", verified
             finally:
                 server.shutdown()
                 worker.join(timeout=3)
@@ -602,5 +663,6 @@ if __name__ == "__main__":
         root = Path(tmp)
         probe_wake_launcher_unit(root)
         probe_desktop(root)
+        probe_verified_desktop(root)
         run(root)
     print("CODEX_WAKE_OK")

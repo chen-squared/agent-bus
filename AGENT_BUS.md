@@ -270,7 +270,7 @@ agent-bus up --agent-id <id> --adapter <opencode|codex|grok|antigravity|tmux|com
 Adapters:
 
 - `opencode`: uses `opencode api session.prompt` (reference implementation).
-- `codex`: starts an idle turn or steers the active turn through the shared App Server (shared between Codex CLI `--remote unix://` and ChatGPT Desktop). It resumes an unloaded thread and rechecks its state before delivery. See [Codex wake](README.md#codex-wake) for setup.
+- `codex` starts an idle turn or steers the active turn on the selected App Server. For Agent Viewer use `--codex-remote desktop`, or supply `unix:///absolute/path` for a custom socket. The default is the Codex daemon. `up --verify-session` checks for an already loaded idle or active chat before changing the binding. Delivery can resume an unloaded thread and recheck its state. See [Codex wake](README.md#codex-wake) for both launch modes.
 - `grok`: binds a Grok Build CLI (`leader.sock.daemon`) or Desktop Molten (`~/.grok/agent-host-daemon/daemon.sock`) session UUID and workspace to a local Agent Host socket, resolving `requestedModel` via `ListModels`/`ResolveModel`. Starts idle turns and steers into the active turn. See [Grok Build CLI and Desktop wake](README.md#grok-build-cli-and-desktop-wake) for setup.
 - `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (supporting Desktop `agentapi` / `language_server` and per-process `agy agentapi` CLI; hot-switches Desktop port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
 - `command`: runs `AGENT_NOTIFY_CMD` / `--notify-cmd`, subject to quoting needs. Preferred generic path; let the agent monitor an inbox file or hook.
@@ -282,7 +282,7 @@ Environment variables:
 - `AGENT_BUS_DB` database path
 - `AGENT_BUS_ADAPTER` adapter type
 - `AGENT_BUS_SESSION` session ID or conversation UUID for the selected adapter
-- `AGENT_BUS_CODEX_REMOTE` optional Codex app-server endpoint
+- `AGENT_BUS_CODEX_REMOTE` optional Codex App Server endpoint, including `desktop` for `${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock`. An explicit `--codex-remote` wins.
 - `AGENT_BUS_GROK_SOCKET` optional Grok Agent Host Unix socket
 - `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_LS_ADDRESS` Antigravity language server `host:port`
 - `ANTIGRAVITY_CSRF_TOKEN` Antigravity language server CSRF token (env only, never logged)

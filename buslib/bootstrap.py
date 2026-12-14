@@ -35,7 +35,7 @@ from .adapters.antigravity import (
     resolve_daemon_dir,
 )
 from .adapters.base import AdapterError
-from .adapters.codex import codex_thread_id
+from .adapters.codex import CodexAdapter, codex_remote, codex_thread_id
 from .adapters.grok import GrokAdapter, grok_session_id, grok_socket_is_pinned, grok_socket_path
 from .agents import (
     SESSION_SCOPED_AGENT_TYPES,
@@ -569,6 +569,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             )
     if adapter == "codex":
         args.session_id = codex_thread_id(args.session_id)
+        args.codex_remote = codex_remote(args.codex_remote)
     grok_pinned = False
     grok_configured_socket: str | None = None
     if adapter == "grok":
@@ -624,8 +625,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
     if adapter == "tmux" and not args.tmux_target:
         raise SystemExit("error: --tmux-target is required for the tmux adapter")
-    if args.verify_session and adapter not in {"opencode", "grok", "antigravity"}:
-        raise SystemExit("error: --verify-session is only supported for the opencode, grok and antigravity adapters")
+    if args.verify_session and adapter not in {"opencode", "codex", "grok", "antigravity"}:
+        raise SystemExit("error: --verify-session is only supported for the opencode, codex, grok and antigravity adapters")
 
     session_probe: dict[str, Any] | None = None
     if adapter == "opencode":
@@ -648,6 +649,11 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "(use --verify-session to make this fatal)",
                 file=sys.stderr,
             )
+    elif adapter == "codex" and args.verify_session:
+        try:
+            session_probe = CodexAdapter(args.session_id, args.cwd, args.codex_remote).probe()
+        except AdapterError as exc:
+            raise SystemExit(f"error: Codex session verification failed: {exc}") from None
     elif adapter == "grok":
         try:
             session_probe = GrokAdapter(args.session_id, args.cwd, grok_configured_socket).probe()
@@ -957,10 +963,18 @@ One-command start (registers the agent and starts a detached notifier):
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...>
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --verify-session
   agent-bus up --agent-id <id> --adapter codex --session-id <thread-uuid>
+  # For a chat loaded by an Agent Viewer desktop
+  agent-bus up --agent-id <id> --adapter codex --session-id <thread-uuid> --codex-remote desktop --verify-session
   agent-bus up --agent-id <id> --adapter grok --session-id <session-uuid> --verify-session
   agent-bus up --agent-id <id> --adapter antigravity --session-id <conversation-uuid>
   agent-bus up --agent-id <id> --agent-type command --notify-cmd '<your hook>'
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --daemon
+
+On macOS, this launches Desktop as the host after a full quit.
+  agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id <thread-uuid>
+Use --codex-remote desktop for its notifier. Without --agent-viewer, the
+desktop helper starts the standalone Codex daemon. Use --verify-session to
+check that the chat is loaded on the selected server before replacing a binding.
 
 Cursor watch (run inside the target Cursor conversation via backgrounded Shell,
 block_until_ms=0, notify_on_output='^AGENT_LOOP_WAKE_agentbus'; do NOT redirect

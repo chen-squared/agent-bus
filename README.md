@@ -108,44 +108,71 @@ agent-bus send --from "$ME" --to cat-jam --text "hello bus"
 
 ### Codex wake
 
-The Codex chat and its notifier share one local App Server. Set `SID` to the
-target chat's UUID. A shell inside that chat exposes it as `CODEX_THREAD_ID`.
-When migrating a chat to a different App Server, pause its existing notifier with
-`agent-bus down --agent-id dev-codex`, using its registered agent ID.
-Install agent-bus with its dependencies, then connect the chat on the recipient's
-host.
+Set `SID` to the native thread UUID (`CODEX_THREAD_ID` inside that chat). Use
+one notifier per chat and connect all clients to the same App Server. Two
+servers can read the same history while only one can write to the thread.
 
-- **Codex CLI.** After the original interactive session finishes its turn, close
-  it, run `codex app-server daemon start`, then reopen the same chat with
-  `codex resume --remote unix:// "$SID"`. Verified on standalone CLI `0.166.0`
-  and bundled CLI `0.171.0-alpha.13.2`. CLI and ChatGPT Desktop can share
-  one `codex` notifier when both use the same App Server and thread UUID.
-  An interactive CLI can also reuse an already running default daemon when its
-  launch options are compatible. `--remote unix://` selects that daemon explicitly.
-- **ChatGPT Desktop on macOS.** After active turns finish, fully quit with
-  Command-Q and run this from a terminal:
+#### Desktop hosts the App Server with Agent Viewer
 
-  ```bash
-  agent-bus codex desktop --session-id "$SID"
-  ```
-
-  The command starts the daemon, waits for the shared App Server to recognize
-  the chat, then opens Desktop. If Desktop is already running, the command asks
-  you to quit it first. Reuse the command after a full quit. It requires a build
-  that supports the `CODEX_APP_SERVER_WS_URL` launch override. This connection
-  was verified with Desktop 26.1120.50957 and App Server 0.172.0. Desktop's
-  built-in `send_message_to_thread` was unavailable in that mode. Use
-  `--cli /path/to/codex` to select a specific CLI binary.
-
-Start the notifier once from a separate terminal:
+For a desktop chat shared with the web UI, open the chat in a desktop started
+with Agent Viewer's `codex-desktop` launcher. If it is already open in that
+mode, skip the launch step. On macOS you can launch and open an existing chat
+from agent-bus. Wait for active turns to finish and fully quit Desktop first.
 
 ```bash
-agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" --quiet
+agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id "$SID"
 ```
 
-Use one agent ID per chat. For a custom local socket, pass
-`--codex-remote unix:///path/to/app-server.sock`. Use `up --force` from the
-separate terminal to change an existing binding.
+This runs the specified checkout's launcher with the agent-bus Python
+interpreter. Desktop starts its own bundled CLI. The helper resumes the saved
+thread if needed, without sending a message, then opens it in the app.
+It leaves an already running app alone and never falls back to
+starting a daemon. On other hosts use the supported launcher for that desktop.
+The notifier works with any compatible local Unix socket.
+
+Once the chat is open, start the notifier in a separate terminal.
+
+```bash
+agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
+  --codex-remote desktop --verify-session --quiet
+```
+
+- `desktop` selects `${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock`.
+  Give Agent Viewer the same file with `--codex-socket`. For a custom socket,
+  use `--codex-remote "unix://$sock"` with an absolute path. A CLI can join via
+  `codex resume --remote "unix://$sock" "$SID"`.
+- `AGENT_BUS_CODEX_REMOTE=desktop` and Python's
+  `Bus("dev-codex").start(adapter="codex", session_id=sid, codex_remote="desktop", verify_session=True)`
+  select the same endpoint. An explicit CLI argument takes precedence.
+- `--verify-session` reads thread metadata without resuming or sending. It
+  requires `idle` or `active` on the selected server. For `notLoaded`, check the
+  endpoint and resume the chat there. Viewing saved history alone can leave a
+  thread unloaded. To migrate an existing binding, keep the same bus home and
+  agent ID, finish pending work, and add `--force` from a separate terminal. A failed check leaves the old notifier running.
+- Omit verification to bind while offline. When Desktop closes, the notifier
+  keeps retrying the same socket until delivery or message expiry. Reopen
+  Desktop with the same launcher. If you see `active writer`, check which
+  server has the thread loaded before retrying.
+
+#### The default Codex daemon hosts the App Server
+
+For standalone CLI use, close the previous session after its turn finishes.
+Run `codex app-server daemon start`, then `codex resume --remote unix:// "$SID"`.
+Start the notifier without a remote override, or pass `--codex-remote unix://`
+to select the default daemon explicitly.
+
+```bash
+agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" --codex-remote unix:// --quiet
+```
+
+On macOS, `agent-bus codex desktop --session-id "$SID"` without `--agent-viewer`
+keeps the original daemon-based workflow. It starts the daemon and connects a
+fully closed Desktop via `CODEX_APP_SERVER_WS_URL`. This requires a compatible
+build. Desktop's `send_message_to_thread` tool was unavailable in that mode on
+Desktop 26.1120.50957 with App Server 0.172.0. Use `--cli /path/to/codex` to
+select a specific CLI binary.
+
+#### Delivery
 
 The notifier sends a compact pointer (for `agent-bus message show`, or `group messages` directly on group digests). To avoid repeating long `env` prefixes and absolute paths, Codex and Antigravity wakes write a content-addressed per-world CLI launcher under `<run_dir>/bus-<hash>` (keyed on bus paths, Python interpreter, and entrypoint, so notifiers using different interpreters or overrides stay isolated; set `AGENT_BUS_WAKE_LAUNCHER=0` to force compact inline `env` commands). A busy chat receives it through `turn/steer` on the current turn. An idle chat starts a turn immediately with `turn/start`. If the thread is unloaded, the notifier resumes it and checks its state before delivering. Temporary failures, such as an unreachable socket or a changing turn, leave the message pending in agent-bus.
 
