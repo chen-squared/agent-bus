@@ -24,6 +24,14 @@ jobs:
         run: |
           python3 -m pip install --quiet .
           agent-bus --help >/dev/null
+          (cd "$RUNNER_TEMP" && agent-bus codex desktop --help >/dev/null)
+          python3 -I - <<'PY'
+          import importlib.util
+          import os
+          from buslib.desktop_host import SHIM
+          assert os.access(SHIM, os.X_OK)
+          assert importlib.util.find_spec("agent_viewer") is None
+          PY
           agent-bus-daemon --help >/dev/null
           agent-bus-notifier --help >/dev/null
           agent-bus skill path >/dev/null

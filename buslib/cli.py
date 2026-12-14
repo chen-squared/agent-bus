@@ -14,6 +14,7 @@ from .agents import (
 from .blobs import cmd_blob_gc, cmd_blob_get, cmd_blob_list, cmd_blob_put
 from .bootstrap import cmd_down, cmd_guide, cmd_home, cmd_up
 from .codex_desktop import cmd_codex_desktop
+from .desktop_host import add_desktop_arguments
 from .db import cmd_init
 from .groups import (
     cmd_group_catch_up, cmd_group_close, cmd_group_create, cmd_group_history,
@@ -65,7 +66,7 @@ def main() -> int:
     p.add_argument("--notify-cmd", default=os.environ.get("AGENT_NOTIFY_CMD"))
     p.add_argument("--allow-unsafe-text", action="store_true", default=os.environ.get("AGENT_BUS_ALLOW_UNSAFE_TEXT") == "1")
     p.add_argument("--cli", default=None, help="OpenCode or Antigravity agentapi CLI path (default: autodetect)")
-    p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="select desktop (Agent Viewer), unix:///path, or a WebSocket URL (default: local Codex daemon)")
+    p.add_argument("--codex-remote", default=os.environ.get("AGENT_BUS_CODEX_REMOTE"), help="select desktop, unix:// for the standalone daemon, a Unix path URI, or a WebSocket URL")
     p.add_argument(
         "--grok-socket",
         default=os.environ.get("AGENT_BUS_GROK_SOCKET"),
@@ -133,10 +134,10 @@ def main() -> int:
 
     p = sub.add_parser("codex", help="Codex integration helpers")
     codex_sub = p.add_subparsers(dest="codex_command", required=True, parser_class=BusArgumentParser)
-    desktop = codex_sub.add_parser("desktop", help="open a macOS Desktop chat via the default daemon or an Agent Viewer checkout")
+    desktop = codex_sub.add_parser("desktop", help="launch Codex Desktop as the shared App Server host")
+    add_desktop_arguments(desktop)
     desktop.add_argument("--session-id", help="existing Codex thread UUID (default: CODEX_THREAD_ID)")
-    desktop.add_argument("--cli", help="Codex CLI path (default: the Desktop bundle, then PATH)")
-    desktop.add_argument("--agent-viewer", metavar="DIR", help="launch Desktop as the host using this Agent Viewer checkout, without starting a Codex daemon")
+    desktop.add_argument("--agent-viewer", metavar="DIR", help=argparse.SUPPRESS)
     desktop.set_defaults(func=cmd_codex_desktop)
 
     p = sub.add_parser("register", help="register or update agent")

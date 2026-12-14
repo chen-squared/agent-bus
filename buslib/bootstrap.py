@@ -724,7 +724,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             if adapter == "codex":
                 expected = (adapter, args.session_id, args.codex_remote)
                 actual = (
-                    binding.get("adapter"), binding.get("session_id"), binding.get("codex_remote"),
+                    binding.get("adapter"), binding.get("session_id"), binding.get("codex_remote") or "unix://",
                 ) if isinstance(binding, dict) else None
             elif adapter == "grok":
                 expected = (adapter, args.session_id, grok_pinned, grok_configured_socket, args.cwd)
@@ -962,19 +962,18 @@ Database: {info['db']}
 One-command start (registers the agent and starts a detached notifier):
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...>
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --verify-session
-  agent-bus up --agent-id <id> --adapter codex --session-id <thread-uuid>
-  # For a chat loaded by an Agent Viewer desktop
   agent-bus up --agent-id <id> --adapter codex --session-id <thread-uuid> --codex-remote desktop --verify-session
   agent-bus up --agent-id <id> --adapter grok --session-id <session-uuid> --verify-session
   agent-bus up --agent-id <id> --adapter antigravity --session-id <conversation-uuid>
   agent-bus up --agent-id <id> --agent-type command --notify-cmd '<your hook>'
   agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> --daemon
 
-On macOS, this launches Desktop as the host after a full quit.
-  agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id <thread-uuid>
-Use --codex-remote desktop for its notifier. Without --agent-viewer, the
-desktop helper starts the standalone Codex daemon. Use --verify-session to
-check that the chat is loaded on the selected server before replacing a binding.
+After a full quit, launch Codex Desktop as the shared host with agent-bus alone.
+  agent-bus codex desktop --session-id <thread-uuid>
+  codex resume --remote "unix://${{CODEX_HOME:-$HOME/.codex}}/agent-viewer/desktop.sock" <thread-uuid>
+On Linux supply --app and --cli to the desktop launcher. For CLI-only machines,
+start the standalone daemon and select unix:// in both --remote and --codex-remote.
+Use --verify-session to check the selected server before replacing a binding.
 
 Cursor watch (run inside the target Cursor conversation via backgrounded Shell,
 block_until_ms=0, notify_on_output='^AGENT_LOOP_WAKE_agentbus'; do NOT redirect

@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import uuid
-from pathlib import Path
 from typing import Any
 
+from ..desktop_host import desktop_socket_path
 from .wake import WakeBusCommand, format_wake_prompt
-
-
-def desktop_socket_path() -> Path:
-    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
-    return home / "agent-viewer" / "desktop.sock"
 
 
 def codex_remote(value: str | None) -> str | None:
     # Keep the stable path in the binding. Codex may retarget the symlink on restart.
-    return f"unix://{desktop_socket_path()}" if value == "desktop" else value
+    if value and value != "desktop":
+        return value
+    path = desktop_socket_path()
+    return f"unix://{path}" if value == "desktop" or path.is_socket() else "unix://"
 
 
 def codex_thread_id(value: str) -> str:

@@ -103,7 +103,7 @@ def verify_thread(thread_id: str, *, remote: str | None, cwd: str) -> str:
     if status == "notLoaded":
         raise AdapterError(
             f"thread {thread_id} is not loaded on this App Server. Check --codex-remote and resume it on the selected server. "
-            "Use --codex-remote desktop for an Agent Viewer desktop."
+            "Use --codex-remote desktop for a shared desktop or unix:// for the standalone daemon."
         )
     if status not in {"idle", "active"}:
         raise AdapterError(f"thread {thread_id} is unavailable ({status})")
@@ -177,7 +177,7 @@ def deliver(thread_id: str, message_id: str, prompt: str, *, remote: str | None,
             if "already has an active writer" in str(exc):
                 raise TransientAdapterError(
                     f"Codex {exc}. Point --codex-remote at the owning App Server "
-                    "(desktop for an Agent Viewer desktop) and check with --verify-session."
+                    "(desktop or unix://) and check with --verify-session."
                 ) from exc
             raise TransientAdapterError(f"Codex thread status unavailable: {exc}") from exc
         if method == "turn/start":

@@ -1,0 +1,4 @@
+#!/bin/sh
+# The app invokes CODEX_CLI_PATH as an executable, without an interpreter argument.
+set -eu
+exec "$SHARED_CODEX_PYTHON" -B "$(dirname "$0")/desktop_host.py" --as-cli "$@"

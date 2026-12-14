@@ -23,6 +23,7 @@ from buslib.adapters.base import AdapterError, DeliveryUnknownError, TransientAd
 from buslib.adapters.codex import CodexAdapter
 from buslib.adapters.wake import WAKE_LAUNCHER_MARKER, WakeBusCommand, format_wake_prompt
 from buslib.codex_desktop import cmd_codex_desktop
+from buslib.desktop_host import SHIM, desktop_env
 
 HERE = Path(__file__).resolve().parent
 THREAD = "d943d26f-c0ac-40a7-af9a-75b59338a3c7"
@@ -415,76 +416,77 @@ def probe_wake_launcher_unit(root: Path) -> None:
 
 
 def probe_desktop(root: Path) -> None:
-    thread_read = ("thread/read", {"result": thread_state("notLoaded")})
-    not_found = ("thread/read", {"error": {"code": -32602, "message": f"thread not found: {THREAD}"}})
-    codex_home = root / "codex"
-    socket_path = codex_home / "app-server-control/app-server-control.sock"
-    check = ["/usr/bin/osascript", "-e", 'application id "com.openai.codex" is running']
-    start = ["/opt/codex", "app-server", "daemon", "start"]
-    launch = [
-        "/usr/bin/open", "-b", "com.openai.codex",
-        "--env", f"CODEX_APP_SERVER_WS_URL=ws+unix://localhost{socket_path}:/rpc",
-        "--env", f"CODEX_HOME={codex_home}", "-u", f"codex://threads/{THREAD}",
-    ]
-    cases = [
-        (["false", "", "false", ""], [check, start, check, launch], thread_read, None),
-        (["true"], [check], thread_read, "is already running"),
-        (["false", "", "true"], [check, start, check], thread_read, "is already running"),
-        (["false", ""], [check, start], not_found, "Check the UUID and CODEX_HOME"),
-    ]
-    args = argparse.Namespace(session_id=None, cli=None, agent_viewer=None)
-    env = {"CODEX_HOME": str(codex_home), "CODEX_THREAD_ID": THREAD}
-    for results, commands, reply, error in cases:
-        server = Server([reply])
-        with (
-            patch("buslib.codex_desktop.sys.platform", "darwin"),
-            patch.dict(os.environ, env),
-            patch("buslib.codex_desktop.shutil.which", return_value="/opt/codex"),
-            patch("buslib.codex_desktop._run", side_effect=results) as run,
-            patch("buslib.adapters.codex_rpc._connect", side_effect=[ConnectionRefusedError(), server]) as connect,
-        ):
-            try:
-                assert cmd_codex_desktop(args) == 0
-            except SystemExit as exc:
-                assert error is not None and error in str(exc), exc
-            else:
-                assert error is None
-        assert [call.args[0] for call in run.call_args_list] == commands
-        if start in commands:
-            assert connect.call_count == 2
-            assert [request["method"] for request in server.requests] == ["initialize", "initialized", "thread/read"]
-            assert server.requests[-1]["params"] == {"threadId": THREAD, "includeTurns": False}
-        else:
-            connect.assert_not_called()
+    home = root / "desktop home"
+    shared = home / "agent-viewer" / "desktop.sock"
+    server_path = root / "desktop-listener.sock"
+    app = Path("/bin/echo")
+    args = argparse.Namespace(session_id=THREAD, cli=app, app=app, socket_dir=None, agent_viewer=None)
+    calls = []
 
-    checkout = root / "agent viewer"
-    module = checkout / "agent_viewer"
-    module.mkdir(parents=True)
-    (module / "codex_desktop.py").touch()
-    args.agent_viewer = str(checkout)
-    shared = codex_home / "agent-viewer" / "desktop.sock"
-    server = Server([thread_read, ("thread/resume", {"result": thread_state("idle")})])
+    def serve(ws):
+        for raw in ws:
+            request = json.loads(raw)
+            calls.append(request)
+            if "id" not in request:
+                continue
+            reply = {
+                "initialize": {},
+                "thread/read": thread_state("notLoaded"),
+                "thread/resume": thread_state("idle"),
+            }[request["method"]]
+            ws.send(json.dumps({"id": request["id"], "result": reply}))
+
+    def open_app(argv, **kwargs):
+        # Only OS launch and navigation are simulated. Exercise the actual
+        # startup handshake and restore an unloaded thread through the socket.
+        assert argv[0] == "/usr/bin/open" and kwargs["check"]
+        if "--env" in argv:
+            assert argv[-1] == str(app)
+            assert f"CODEX_CLI_PATH={SHIM}" in argv
+            assert f"SHARED_CODEX_DIR={shared.parent}" in argv
+            assert not any("CODEX_APP_SERVER_WS_URL" in arg for arg in argv)
+            shared.symlink_to(server_path)
+        else:
+            assert argv == ["/usr/bin/open", "-a", str(app), "-u", f"codex://threads/{THREAD}"]
+
+    assert os.access(SHIM, os.X_OK)
+    printed = subprocess.check_output(
+        [str(SHIM), "app-server", "--print-startup-config"], text=True,
+        env={**os.environ, **desktop_env(app, shared.parent)},
+    )
+    assert printed.strip() == "app-server --print-startup-config" and not shared.parent.exists()
+
     with (
-        patch("buslib.codex_desktop.sys.platform", "darwin"),
-        patch.dict(os.environ, env),
-        patch("buslib.codex_desktop._run") as run_cmd,
-        patch("buslib.adapters.codex_rpc._connect", return_value=server) as connect,
+        patch.dict(os.environ, {"CODEX_HOME": str(home), "CODEX_APP_SERVER_WS_URL": ""}),
+        patch("buslib.desktop_host.sys.platform", "darwin"),
+        patch("buslib.desktop_host._is_open", side_effect=[True, False]),
+        patch("buslib.desktop_host.subprocess.run", side_effect=open_app) as launched,
+        unix_serve(serve, str(server_path)) as server,
     ):
-        assert cmd_codex_desktop(args) == 0
-    launch_viewer, open_thread = run_cmd.call_args_list
-    assert launch_viewer.args[0] == [sys.executable, "-B", "-m", "agent_viewer", "codex-desktop"]
-    assert launch_viewer.kwargs["cwd"] == checkout.resolve()
-    assert launch_viewer.kwargs["env"]["CODEX_HOME"] == str(codex_home)
-    connect.assert_called_once_with(f"unix://{shared}", str(shared.parent))
-    assert [r["method"] for r in server.requests] == ["initialize", "initialized", "thread/read", "thread/resume"]
-    assert server.requests[-1]["params"] == {"threadId": THREAD, "excludeTurns": True}
-    assert open_thread.args[0] == ["/usr/bin/open", "-b", "com.openai.codex", "-u", f"codex://threads/{THREAD}"]
+        try:
+            cmd_codex_desktop(args)
+        except SystemExit as exc:
+            assert "Fully quit" in str(exc), exc
+        else:
+            raise AssertionError("must reject an already running desktop")
+        launched.assert_not_called()
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            assert cmd_codex_desktop(args) == 0
+            assert launched.call_count == 2
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+    assert [r["method"] for r in calls] == ["initialize", "initialized", "thread/read", "thread/resume"]
+    assert calls[-1]["params"] == {"threadId": THREAD, "excludeTurns": True}
 
 
 def probe_verified_desktop(root: Path) -> None:
     home = root / "codex home"
     remote = f"unix://{home}/agent-viewer/desktop.sock"
     with patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+        assert CodexAdapter(THREAD, str(root)).remote == "unix://"
         adapter = CodexAdapter(THREAD, str(root), "desktop")
         assert adapter.remote == remote
         for state in ("notLoaded", "idle", "active"):
@@ -590,6 +592,13 @@ def run(root: Path) -> None:
             worker.start()
             try:
                 wait_for_message(lambda row: row[0] == "acked")
+                # Running Desktop is the default for a new binding. An explicit
+                # daemon URI must still select a distinct endpoint.
+                auto = run_cli("up", "--agent-id", "receiver", "--adapter", "codex", "--verify-session")
+                assert json.loads(auto.stdout)["already_running"]
+                standalone = run_cli("up", "--agent-id", "receiver", "--adapter", "codex",
+                                     "--codex-remote", "unix://", check=False)
+                assert standalone.returncode and "different notifier binding" in standalone.stderr
                 env["AGENT_BUS_CODEX_REMOTE"] = "desktop"
                 verified = json.loads(run_cli(
                     "up", "--agent-id", "receiver", "--adapter", "codex", "--verify-session", "--quiet",

@@ -46,34 +46,36 @@ agent-bus up --agent-id <id> --agent-type opencode --session-id <ses_...> \
   --verify-session --quiet
 ```
 
-For Codex, set `SID` to the native UUID (`CODEX_THREAD_ID` in the target chat).
-Use the same App Server and one notifier per chat.
+For Codex, use the native thread UUID (`CODEX_THREAD_ID` in the target chat)
+as `SID`. All clients and the notifier must use the same App Server.
 
-- If Desktop hosts the session via Agent Viewer, keep it running. To launch
-  this mode on macOS after a full quit, use
-  `agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id "$SID"`.
-  The helper resumes an unloaded chat without sending a message. Once the chat
-  is loaded, run the following from a separate terminal.
+- For a desktop chat, agent-bus includes the shared desktop launcher.
+  After a full quit use `agent-bus codex desktop --session-id "$SID"`.
+  Skip this step if the shared desktop is already running. The launcher
+  resumes the chat without sending a message. Agent Viewer is optional.
+  On Linux supply `--app` and `--cli` for a compatible desktop.
+- To join the same desktop thread from a terminal, use
+  `codex resume --remote "unix://${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock" "$SID"`.
+- For a CLI-only host use `codex app-server daemon start`, then
+  `codex resume --remote unix:// "$SID"`. Use `--codex-remote unix://`
+  for the notifier in this case.
 
-  ```bash
-  agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
-    --codex-remote desktop --verify-session --quiet
-  ```
+Start the desktop notifier in a separate terminal.
 
-  `desktop` points to `${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock`.
-  For a custom path use `--codex-remote "unix://$sock"`. A closed Desktop
-  leaves messages pending on that endpoint until delivery or expiry.
-- For the standalone daemon, use `codex app-server daemon start`, then
-  `codex resume --remote unix:// "$SID"` and the same notifier command with
-  `--codex-remote unix://`. The macOS helper without `--agent-viewer` connects
-  a fully closed Desktop to this daemon and may lose desktop-specific tools.
+```bash
+agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
+  --codex-remote desktop --verify-session --quiet
+```
 
-`--verify-session` requires an idle or active thread loaded on the selected
-server. For `notLoaded` or `active writer`, check the endpoint and resume the
-chat there. Omit the check for intentional offline startup. When changing a
-binding, keep the original bus home and agent ID. Run `up --force` with
-`--verify-session` from a separate terminal after the active turn finishes.
-A failed check preserves the old notifier.
+For a custom path pass the same `unix://$sock` to both remote flags.
+Without a remote override, the notifier selects the desktop socket at
+startup if present, otherwise the CLI daemon. It keeps that choice.
+`--verify-session` requires a loaded idle or active thread. For `notLoaded`
+or `active writer`, check the endpoint and resume the chat there.
+Omit verification for intentional offline startup. When changing a binding,
+keep the original bus home and agent ID. Run `up --force --verify-session`
+from a separate terminal after active work finishes. A failed check
+preserves the old notifier.
 
 The notifier steers the current turn when busy and starts a new turn when idle.
 It resumes an unloaded thread before deciding which method to use. Temporary

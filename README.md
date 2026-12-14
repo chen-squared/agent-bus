@@ -112,65 +112,69 @@ Set `SID` to the native thread UUID (`CODEX_THREAD_ID` inside that chat). Use
 one notifier per chat and connect all clients to the same App Server. Two
 servers can read the same history while only one can write to the thread.
 
-#### Desktop hosts the App Server with Agent Viewer
+#### Desktop hosts the App Server
 
-For a desktop chat shared with the web UI, open the chat in a desktop started
-with Agent Viewer's `codex-desktop` launcher. If it is already open in that
-mode, skip the launch step. On macOS you can launch and open an existing chat
-from agent-bus. Wait for active turns to finish and fully quit Desktop first.
+The launcher is included in agent-bus. It runs the official desktop and its
+bundled Codex CLI. Agent Viewer is optional. Wait for active turns to finish
+and fully quit the desktop before launching it.
 
 ```bash
-agent-bus codex desktop --agent-viewer /path/to/agent-viewer --session-id "$SID"
+agent-bus codex desktop --session-id "$SID"
 ```
 
-This runs the specified checkout's launcher with the agent-bus Python
-interpreter. Desktop starts its own bundled CLI. The helper resumes the saved
-thread if needed, without sending a message, then opens it in the app.
-It leaves an already running app alone and never falls back to
-starting a daemon. On other hosts use the supported launcher for that desktop.
-The notifier works with any compatible local Unix socket.
+Without `--session-id` the launcher uses `CODEX_THREAD_ID` if set, or starts
+Desktop without selecting a thread. When given a thread it resumes it without
+sending a message. On macOS it also opens the chat in the app. The default
+app is `/Applications/ChatGPT.app`. On Linux supply `--app /path/to/desktop`
+and `--cli /path/to/codex` for a desktop that supports `CODEX_CLI_PATH`.
+The macOS desktop was tested. Linux window navigation is not implemented.
 
-Once the chat is open, start the notifier in a separate terminal.
+Start the notifier from a separate terminal. To join from the CLI, pass the
+same socket and UUID.
 
 ```bash
 agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
   --codex-remote desktop --verify-session --quiet
+sock="${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock"
+codex resume --remote "unix://$sock" "$SID"
 ```
 
-- `desktop` selects `${CODEX_HOME:-$HOME/.codex}/agent-viewer/desktop.sock`.
-  Give Agent Viewer the same file with `--codex-socket`. For a custom socket,
-  use `--codex-remote "unix://$sock"` with an absolute path. A CLI can join via
-  `codex resume --remote "unix://$sock" "$SID"`.
-- `AGENT_BUS_CODEX_REMOTE=desktop` and Python's
-  `Bus("dev-codex").start(adapter="codex", session_id=sid, codex_remote="desktop", verify_session=True)`
-  select the same endpoint. An explicit CLI argument takes precedence.
-- `--verify-session` reads thread metadata without resuming or sending. It
-  requires `idle` or `active` on the selected server. For `notLoaded`, check the
-  endpoint and resume the chat there. Viewing saved history alone can leave a
-  thread unloaded. To migrate an existing binding, keep the same bus home and
-  agent ID, finish pending work, and add `--force` from a separate terminal. A failed check leaves the old notifier running.
-- Omit verification to bind while offline. When Desktop closes, the notifier
-  keeps retrying the same socket until delivery or message expiry. Reopen
-  Desktop with the same launcher. If you see `active writer`, check which
-  server has the thread loaded before retrying.
+The `agent-viewer` directory in the socket path is a shared naming convention.
+The launcher creates it with private permissions. If using the web UI, start
+it with `--codex-socket "$sock"`. The two tools ship the same launcher. Start
+Desktop once using either one. With a custom `--socket-dir`, use the printed
+`unix:///absolute/path/desktop.sock` for both clients' remote flags.
 
-#### The default Codex daemon hosts the App Server
+#### CLI-only hosts
 
-For standalone CLI use, close the previous session after its turn finishes.
-Run `codex app-server daemon start`, then `codex resume --remote unix:// "$SID"`.
-Start the notifier without a remote override, or pass `--codex-remote unix://`
-to select the default daemon explicitly.
+Run one daemon on the machine with Codex. After the previous client releases
+the chat, connect the terminal and the notifier to that same daemon.
 
 ```bash
-agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" --codex-remote unix:// --quiet
+codex app-server daemon start
+codex resume --remote unix:// "$SID"
+
+# In a separate terminal
+agent-bus up --agent-id dev-codex --adapter codex --session-id "$SID" \
+  --codex-remote unix:// --verify-session --quiet
 ```
 
-On macOS, `agent-bus codex desktop --session-id "$SID"` without `--agent-viewer`
-keeps the original daemon-based workflow. It starts the daemon and connects a
-fully closed Desktop via `CODEX_APP_SERVER_WS_URL`. This requires a compatible
-build. Desktop's `send_message_to_thread` tool was unavailable in that mode on
-Desktop 26.1120.50957 with App Server 0.172.0. Use `--cli /path/to/codex` to
-select a specific CLI binary.
+#### Selecting and checking a server
+
+- `--codex-remote` overrides `AGENT_BUS_CODEX_REMOTE`. With neither set, a
+  notifier selects the default desktop socket if present at startup, otherwise
+  the CLI daemon. It keeps this choice across disconnects. Pin `desktop`
+  for a service that may start before Desktop, or `unix://` for the daemon.
+- In Python use `Bus("dev-codex").start(adapter="codex", session_id=sid, codex_remote="desktop", verify_session=True)`.
+- `--verify-session` checks for `idle` or `active` without resuming or sending.
+  If you see `notLoaded` or `active writer`, check the endpoint and resume the
+  chat on the intended server. Viewing saved history alone can leave it
+  unloaded. Omit verification to bind while offline.
+- When changing an existing binding, keep the same bus home and agent ID.
+  Finish pending work and use `--force --verify-session` from a separate
+  terminal. A failed check leaves the previous notifier running. If Desktop
+  closes, the notifier retries its socket until delivery or message expiry.
+  Reopen Desktop using the same launcher.
 
 #### Delivery
 

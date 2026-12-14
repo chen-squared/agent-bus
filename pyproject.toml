@@ -19,4 +19,5 @@ agent-bus-notifier = "buslib.notifier:main"
 include = ["buslib*"]
 
 [tool.setuptools.package-data]
+"buslib" = ["desktop_cli"]
 "buslib.skills" = ["agent-bus/SKILL.md"]
