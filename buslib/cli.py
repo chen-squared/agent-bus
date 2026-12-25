@@ -77,7 +77,7 @@ def main() -> int:
         "--antigravity-rediscover",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="rediscover Antigravity port/CSRF from daemon/*.json on unreachable/401 (default: on unless --antigravity-ls-address is pinned)",
+        help="rediscover Antigravity port/CSRF from Desktop daemon/*.json or CLI cli-server.json on unreachable/401 (default: on unless --antigravity-ls-address is pinned)",
     )
     p.add_argument("--cwd", default=os.environ.get("AGENT_BUS_CWD"), help="adapter working directory (default: current directory)")
     p.add_argument("--display-name")

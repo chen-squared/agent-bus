@@ -261,17 +261,24 @@ def get_conversation(
 
 
 def resolve_daemon_dir(daemon_dir: str | Path | None = None) -> Path | None:
-    """Resolve Antigravity's local daemon discovery directory, or None if disabled."""
+    """Resolve Antigravity's primary local daemon discovery directory, or None if disabled."""
+    dirs = resolve_daemon_dirs(daemon_dir)
+    return dirs[0] if dirs else None
+
+
+def resolve_daemon_dirs(daemon_dir: str | Path | None = None) -> list[Path]:
+    """Resolve daemon discovery directories, Desktop first and CLI shared server second."""
     if daemon_dir is not None:
         raw = str(daemon_dir).strip()
-        return Path(raw).expanduser() if raw else None
+        return [Path(raw).expanduser()] if raw else []
     if "AGENT_BUS_ANTIGRAVITY_DAEMON_DIR" in os.environ:
         raw = os.environ["AGENT_BUS_ANTIGRAVITY_DAEMON_DIR"].strip()
-        return Path(raw).expanduser() if raw else None
+        return [Path(raw).expanduser()] if raw else []
     app_data = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
     if app_data:
-        return Path(app_data).expanduser() / "daemon"
-    return Path.home() / ".gemini" / "antigravity" / "daemon"
+        return [Path(app_data).expanduser() / "daemon"]
+    home = Path.home() / ".gemini"
+    return [home / "antigravity" / "daemon", home / "antigravity-cli" / "daemon"]
 
 
 def env_antigravity_rediscover() -> bool | None:
@@ -311,6 +318,58 @@ def _pid_exists(pid: int) -> bool:
     return True
 
 
+def _daemon_http_port(data: dict[str, Any]) -> int | None:
+    """Accept Desktop `httpPort` and CLI shared-server `port`."""
+    for key in ("httpPort", "port"):
+        port = data.get(key)
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            continue
+        return port
+    return None
+
+
+def _is_cli_shared_server(path: Path, data: dict[str, Any]) -> bool:
+    return path.name == "cli-server.json" or ("port" in data and "httpPort" not in data)
+
+
+def _flock_holder_pids(path: Path) -> set[int]:
+    try:
+        inode = path.stat().st_ino
+    except OSError:
+        return set()
+    holders: set[int] = set()
+    try:
+        lines = Path("/proc/locks").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+    for line in lines:
+        parts = line.split()
+        if "FLOCK" not in parts or "->" in parts:
+            continue
+        pid = None
+        ident = None
+        for index, part in enumerate(parts):
+            if part in {"READ", "WRITE"} and index + 1 < len(parts) and parts[index + 1].isdigit():
+                pid = int(parts[index + 1])
+            if part.count(":") == 2:
+                ident = part
+        if pid is None or ident is None:
+            continue
+        try:
+            lock_inode = int(ident.rsplit(":", 1)[1])
+        except ValueError:
+            continue
+        if lock_inode == inode and _pid_exists(pid):
+            holders.add(pid)
+    return holders
+
+
+def _cli_session_attached(daemon_dir: Path, session_id: str, pid: int) -> bool:
+    """True when the shared CLI server holds this conversation's presence lock."""
+    lock_path = daemon_dir.parent / "presence" / f"{session_id}.lock"
+    return pid in _flock_holder_pids(lock_path)
+
+
 def _address_port(address: str | None) -> int | None:
     if not address:
         return None
@@ -323,8 +382,20 @@ def _address_port(address: str | None) -> int | None:
     return int(norm.rsplit(":", 1)[1])
 
 
-def _iter_daemon_candidates(daemon_dir: Path) -> list[tuple[str, int, str]]:
+def _iter_daemon_candidates(
+    daemon_dir: Path,
+    session_id: str | None = None,
+) -> list[tuple[str, int, str]]:
     """Return validated (ls_address, http_port, csrf_token) daemon candidates newest-first."""
+    ranked = _ranked_daemon_candidates(daemon_dir, session_id=session_id)
+    return [(addr, port, token) for _, addr, port, token in ranked]
+
+
+def _ranked_daemon_candidates(
+    daemon_dir: Path,
+    session_id: str | None = None,
+) -> list[tuple[tuple[float, str], str, int, str]]:
+    """Return validated daemon candidates as ((mtime, name), address, port, token)."""
     if not daemon_dir.is_dir():
         return []
     try:
@@ -350,9 +421,9 @@ def _iter_daemon_candidates(daemon_dir: Path) -> list[tuple[str, int, str]]:
         ranked.append(((st.st_mtime, path.name), path))
     ranked.sort(key=lambda item: item[0], reverse=True)
 
-    candidates: list[tuple[str, int, str]] = []
+    candidates: list[tuple[tuple[float, str], str, int, str]] = []
     seen: set[tuple[int, str]] = set()
-    for _, path in ranked:
+    for rank, path in ranked:
         if len(candidates) >= _DAEMON_DISCOVERY_CAP:
             break
         try:
@@ -361,8 +432,8 @@ def _iter_daemon_candidates(daemon_dir: Path) -> list[tuple[str, int, str]]:
             continue
         if not isinstance(data, dict):
             continue
-        port = data.get("httpPort")
-        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        port = _daemon_http_port(data)
+        if port is None:
             continue
         raw_token = data.get("csrfToken")
         if not isinstance(raw_token, str) or not raw_token.strip():
@@ -372,11 +443,19 @@ def _iter_daemon_candidates(daemon_dir: Path) -> list[tuple[str, int, str]]:
         if pid is not None:
             if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not _pid_exists(pid):
                 continue
+        if _is_cli_shared_server(path, data):
+            if (
+                not session_id
+                or not isinstance(pid, int)
+                or isinstance(pid, bool)
+                or not _cli_session_attached(daemon_dir, session_id, pid)
+            ):
+                continue
         key = (port, token)
         if key in seen:
             continue
         seen.add(key)
-        candidates.append((f"127.0.0.1:{port}", port, token))
+        candidates.append((rank, f"127.0.0.1:{port}", port, token))
     return candidates
 
 
@@ -418,14 +497,25 @@ def discover_antigravity_daemon(
     timeout: float = 5.0,
 ) -> dict[str, Any] | None:
     """Find a running local Antigravity language server that owns session_id."""
-    resolved_dir = resolve_daemon_dir(daemon_dir)
-    if resolved_dir is None:
+    resolved_dirs = resolve_daemon_dirs(daemon_dir)
+    if not resolved_dirs:
         return None
     excluded_port = _address_port(exclude_address)
     excluded_tok = resolve_csrf_token(exclude_csrf_token) if exclude_csrf_token is not None else ""
     prefix = cli_prefix
 
-    for candidate_addr, port, token in _iter_daemon_candidates(resolved_dir):
+    ranked: list[tuple[tuple[float, str], str, int, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for resolved_dir in resolved_dirs:
+        for item in _ranked_daemon_candidates(resolved_dir, session_id=session_id):
+            key = (item[2], item[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            ranked.append(item)
+    ranked.sort(key=lambda item: item[0], reverse=True)
+
+    for _, candidate_addr, port, token in ranked[:_DAEMON_DISCOVERY_CAP]:
         if excluded_port == port and excluded_tok == token:
             continue
         probe = get_conversation(session_id, ls_address=candidate_addr, csrf_token=token, timeout=timeout)
@@ -747,4 +837,5 @@ __all__ = [
     "resolve_antigravity_rediscover",
     "resolve_csrf_token",
     "resolve_daemon_dir",
+    "resolve_daemon_dirs",
 ]

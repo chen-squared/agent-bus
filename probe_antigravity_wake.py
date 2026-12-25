@@ -26,6 +26,7 @@ from buslib.adapters.antigravity import (
     resolve_antigravity_cli,
     resolve_antigravity_rediscover,
     resolve_daemon_dir,
+    resolve_daemon_dirs,
 )
 from buslib.adapters.base import AdapterError, DeliveryUnknownError, TransientAdapterError
 
@@ -557,6 +558,14 @@ def probe_rediscover_unit() -> None:
             assert resolve_daemon_dir() is None
         with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": str(daemon_dir)}, clear=False):
             assert resolve_daemon_dir() == daemon_dir
+            assert resolve_daemon_dirs() == [daemon_dir]
+        with patch.dict(os.environ, {"AGENT_BUS_ANTIGRAVITY_DAEMON_DIR": "", "ANTIGRAVITY_APP_DATA_DIR": ""}, clear=False):
+            os.environ.pop("AGENT_BUS_ANTIGRAVITY_DAEMON_DIR", None)
+            os.environ.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+            assert resolve_daemon_dirs() == [
+                Path.home() / ".gemini" / "antigravity" / "daemon",
+                Path.home() / ".gemini" / "antigravity-cli" / "daemon",
+            ]
 
         with (
             FakeConversationServer(csrf_token="tok-old", conversations={CONVERSATION}) as srv_old,
@@ -624,6 +633,38 @@ def probe_rediscover_unit() -> None:
             assert found["csrf_token"] == "tok-new"
             assert found["probe"]["rediscovered"] is True
             assert found["probe"]["confirmed_conversation_id"] == CONVERSATION
+
+            # CLI shared-server schema uses `port` and requires the server pid to hold presence.
+            import fcntl
+
+            cli_home = root / "cli-home"
+            cli_daemon = cli_home / "daemon"
+            cli_presence = cli_home / "presence"
+            cli_daemon.mkdir(parents=True)
+            cli_presence.mkdir()
+            lock_path = cli_presence / f"{CONVERSATION}.lock"
+            lock_path.write_text("")
+            (cli_daemon / "cli-server.json").write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "port": srv_new.httpd.server_address[1],
+                        "csrfToken": "tok-new",
+                        "schemaVersion": 1,
+                    }
+                )
+            )
+            assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
+            holder_fd = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                found_cli = discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon)
+                assert found_cli is not None
+                assert found_cli["ls_address"] == f"127.0.0.1:{srv_new.httpd.server_address[1]}"
+                assert found_cli["csrf_token"] == "tok-new"
+            finally:
+                fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                os.close(holder_fd)
 
             # unimplemented fallback via agentapi get-conversation-metadata must confirm UUID.
             unimpl_dir = root / "unimpl_daemon"

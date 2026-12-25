@@ -119,7 +119,30 @@ sign in:
 grok agent leader --no-exit-on-disconnect
 ```
 
-For an Antigravity conversation, pass its conversation UUID
+For an Antigravity CLI (`agy`) conversation, keep the TUI on the shared CLI
+server. Bare `agy` and `agy --no-server` start a per-process embedded language
+server and write no discovery file, so restart auto-find cannot follow that
+TUI. Start the shared server, attach with `--server`, then start the notifier
+from an external shell:
+
+```bash
+agy login --status
+agy server start
+agy server status
+agy --server --conversation "$ANTIGRAVITY_CONVERSATION_ID"
+agent-bus up --agent-id <id> --adapter antigravity \
+  --session-id "$ANTIGRAVITY_CONVERSATION_ID" \
+  --antigravity-rediscover --verify-session --quiet
+```
+
+A new conversation can use `agy --server`. `--server` fails if no shared
+server is running. Several attached conversations share that one server port;
+delivery still targets `--session-id`. The shared server publishes
+`~/.gemini/antigravity-cli/daemon/cli-server.json` (`port` + `csrfToken`) and
+holds the conversation presence lock. Leave `--antigravity-ls-address` unset
+so later `agy server restart` can hot-switch the notifier.
+
+For Antigravity Desktop, pass the conversation UUID
 (`"$ANTIGRAVITY_CONVERSATION_ID"` inside that conversation's shell) and start
 the notifier with access to `ANTIGRAVITY_LS_ADDRESS` and
 `ANTIGRAVITY_CSRF_TOKEN` (outside the terminal sandbox if started from inside
@@ -133,17 +156,15 @@ agent-bus up --agent-id <id> --adapter antigravity \
 The notifier verifies the target conversation via
 `ConversationService/GetConversation` and delivers pointer prompts via
 `agentapi send-message` (or `agy agentapi send-message` /
-`ANTIGRAVITY_AGENTAPI_EXE` for `agy` CLI `1.5.24`; wakes idle conversations and
-injects mid-turn into running ones). Note that `agy` CLI runs a per-process
-embedded language server (`~/.gemini/antigravity-cli`, no `daemon/*.json`) so
-each `agy` CLI session needs its own notifier separate from Desktop and stops
-when `agy` exits. Unless `--antigravity-ls-address` is pinned (or
-`--no-antigravity-rediscover` is passed), `unreachable`/`401` failures
-best-effort rediscover the new port/CSRF from local
-`~/.gemini/antigravity/daemon/*.json` after verifying `--session-id` ownership;
-if that fails, restart the notifier with `agent-bus up ... --force`. Pass
-`--antigravity-rediscover` to also resolve port/CSRF at startup without env
-vars (depends on internal `daemon/*.json`).
+`ANTIGRAVITY_AGENTAPI_EXE` for `agy` CLI; wakes idle conversations and
+injects mid-turn into running ones). Desktop writes
+`~/.gemini/antigravity/daemon/*.json`. Unless `--antigravity-ls-address` is
+pinned (or `--no-antigravity-rediscover` is passed), `unreachable`/`401`
+failures best-effort rediscover the new port/CSRF from Desktop `daemon/*.json`
+or CLI `cli-server.json` after verifying `--session-id` ownership. A CLI
+candidate is accepted only while that server holds the presence lock. If
+rediscovery fails, restart the notifier with `agent-bus up ... --force`.
+Bare `agy` still needs that `--force` rebind after the TUI restarts.
 
 For a command adapter (Claude Code or a custom hook):
 

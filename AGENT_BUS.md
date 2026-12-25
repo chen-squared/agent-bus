@@ -272,7 +272,7 @@ Adapters:
 - `opencode`: uses `opencode api session.prompt` (reference implementation).
 - `codex` starts an idle turn or steers the active turn. Run `agent-bus codex desktop` to host the shared App Server with the desktop alone. The notifier selects its socket at startup if present, otherwise the CLI daemon. Pin a server with `--codex-remote desktop`, `unix://` (CLI daemon), or `unix:///absolute/path`. Use the same path with `codex resume --remote`. The optional `--verify-session` checks for an already loaded idle or active chat before changing the binding. See [Codex wake](README.md#codex-wake).
 - `grok`: binds a Grok Build CLI (`leader.sock.daemon`) or Desktop Molten (`~/.grok/agent-host-daemon/daemon.sock`) session UUID and workspace to a local Agent Host socket, resolving `requestedModel` via `ListModels`/`ResolveModel`. Starts idle turns and steers into the active turn. See [Grok Build CLI and Desktop wake](README.md#grok-build-cli-and-desktop-wake) for setup.
-- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (supporting Desktop `agentapi` / `language_server` and per-process `agy agentapi` CLI; hot-switches Desktop port/CSRF from `daemon/*.json` on `unreachable`/`401` after verifying `session_id` ownership unless pinned or disabled via `--no-antigravity-rediscover`). See [Antigravity wake](README.md#antigravity-wake) for setup.
+- `antigravity`: checks target existence/runState via `ConversationService/GetConversation` and delivers a pointer via `agentapi send-message` (supporting Desktop `agentapi` / `language_server` and `agy agentapi` CLI). Unpinned notifiers hot-switch port/CSRF from Desktop `daemon/*.json` or the shared CLI server `cli-server.json` on `unreachable`/`401` after verifying `session_id` ownership, unless pinned or disabled via `--no-antigravity-rediscover`. For `agy` CLI, run `agy server start` and attach with `agy --server`; bare `agy` writes no discovery file. See [Antigravity wake](README.md#antigravity-wake) for setup.
 - `command`: runs `AGENT_NOTIFY_CMD` / `--notify-cmd`, subject to quoting needs. Preferred generic path; let the agent monitor an inbox file or hook.
 - `tmux`: uses tmux send-keys; checks idle before injecting (final fallback only; less reliable because terminal injection can race typing).
 
@@ -286,8 +286,8 @@ Environment variables:
 - `AGENT_BUS_GROK_SOCKET` optional Grok Agent Host Unix socket
 - `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_LS_ADDRESS` Antigravity language server `host:port`
 - `ANTIGRAVITY_CSRF_TOKEN` Antigravity language server CSRF token (env only, never logged)
-- `AGENT_BUS_ANTIGRAVITY_REDISCOVER` `1`/`0` override for Antigravity `daemon/*.json` rediscovery on `unreachable`/`401` (default: enabled unless LS address is pinned)
-- `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` override Antigravity `daemon/*.json` directory (empty string disables)
+- `AGENT_BUS_ANTIGRAVITY_REDISCOVER` `1`/`0` override for Antigravity discovery-file rediscovery on `unreachable`/`401` (default: enabled unless LS address is pinned)
+- `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` override Antigravity discovery directory (empty string disables). Default scan is Desktop `~/.gemini/antigravity/daemon` plus CLI `~/.gemini/antigravity-cli/daemon`.
 - `TMUX_TARGET` tmux pane
 - `AGENT_NOTIFY_CMD` generic command template
   Placeholders: `{agent_id}`, `{session_id}`, `{from_agent}`, `{message_id}`,

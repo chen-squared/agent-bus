@@ -32,7 +32,7 @@ from .adapters.antigravity import (
     probe_antigravity_session,
     resolve_antigravity_rediscover,
     resolve_csrf_token,
-    resolve_daemon_dir,
+    resolve_daemon_dirs,
 )
 from .adapters.base import AdapterError
 from .adapters.codex import CodexAdapter, codex_remote, codex_thread_id
@@ -607,8 +607,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         if (not args.antigravity_ls_address or not ag_csrf) and explicit_rediscover:
             found = discover_antigravity_daemon(args.session_id, cli_path=args.cli)
             if found is None:
-                daemon_location = resolve_daemon_dir()
-                where = str(daemon_location) if daemon_location is not None else "disabled"
+                daemon_locations = resolve_daemon_dirs()
+                where = ", ".join(str(path) for path in daemon_locations) if daemon_locations else "disabled"
                 raise SystemExit(
                     f"error: could not discover a running Antigravity language server "
                     f"for conversation {args.session_id} (checked {where})"

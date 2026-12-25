@@ -319,10 +319,24 @@ the flat `postToolUse` entries used by the legacy adapter. See the
 
 Antigravity conversations expose `agentapi send-message` (and
 `ConversationService/GetConversation` on `ANTIGRAVITY_LS_ADDRESS`), which wakes
-idle conversations and injects mid-turn into running ones. Start the notifier
-with access to the local Antigravity language server (outside the terminal
-sandbox when launched from inside Antigravity, or from an external terminal
-with `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` exported):
+idle conversations and injects mid-turn into running ones. For `agy` CLI, keep
+the TUI on the shared server. Bare `agy` writes no discovery file, so a later
+restart cannot auto-find the new port.
+
+```bash
+agy login --status
+agy server start
+agy server status
+agy --server --conversation "$ANTIGRAVITY_CONVERSATION_ID"
+agent-bus up --agent-id dev-agy --adapter antigravity \
+  --session-id "$ANTIGRAVITY_CONVERSATION_ID" \
+  --antigravity-rediscover --verify-session --quiet
+```
+
+For Antigravity Desktop, start the notifier with access to the local language
+server (outside the terminal sandbox when launched from inside Antigravity, or
+from an external terminal with `ANTIGRAVITY_LS_ADDRESS` and
+`ANTIGRAVITY_CSRF_TOKEN` exported):
 
 ```bash
 agent-bus up --agent-id dev-agy --adapter antigravity \
@@ -340,19 +354,33 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   `~/.gemini/antigravity/bin/agentapi`, Antigravity Desktop's
   `language_server`, or `agy` on `PATH` / `~/.local/bin/agy`, which runs as
   `agy agentapi`).
-- **Antigravity CLI (`agy`) vs Desktop** (verified on `agy` `1.5.24`): inside an
-  interactive `agy` session, the shell exports `ANTIGRAVITY_LS_ADDRESS`,
-  `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_CONVERSATION_ID`,
-  `ANTIGRAVITY_APP_DATA_DIR` (`~/.gemini/antigravity-cli`), and
-  `ANTIGRAVITY_AGENTAPI_EXE` (`/path/to/agy`), and supports both
-  `ConversationService/GetConversation` and `agy agentapi send-message` (idle
-  wake and mid-turn injection). CLI and Desktop share the `antigravity` adapter
-  but **cannot** share a running daemon or notifier: Desktop
-  (`~/.gemini/antigravity/`) runs a persistent hub that writes `daemon/*.json`,
-  whereas `agy` CLI runs a per-process embedded language server on a random
-  loopback port without `daemon/*.json`. Closing `agy` stops its server (wakes
-  defer cleanly as `queued` without cross-delivering to Desktop; rebind with
-  `up ... --force` after reopening).
+- **Antigravity CLI (`agy`) vs Desktop**: inside an interactive `agy` session,
+  the shell exports `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`,
+  `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_APP_DATA_DIR`
+  (`~/.gemini/antigravity-cli`), and `ANTIGRAVITY_AGENTAPI_EXE`
+  (`/path/to/agy`), and supports both `ConversationService/GetConversation`
+  and `agy agentapi send-message` (idle wake and mid-turn injection). CLI and
+  Desktop share the `antigravity` adapter. Desktop (`~/.gemini/antigravity/`)
+  runs a persistent hub that writes `daemon/*.json` with `httpPort` and
+  `csrfToken`. Keep CLI conversations on the shared server so restart
+  auto-find can follow them.
+- **Shared CLI server:** start the shared server, then attach the TUI to it.
+  The server publishes `~/.gemini/antigravity-cli/daemon/cli-server.json`
+  (`port` + `csrfToken`, mode 0600) and holds each attached conversation's
+  `presence/<conversation-id>.lock`. Several attached conversations share that
+  one port; `send-message` and `GetConversation` still address one
+  conversation UUID.
+
+  A new conversation can use `agy --server`. `--server` fails if no shared
+  server is running. Bare `agy` and `agy --no-server` keep the standalone
+  embedded server, write no discovery file, and still need a notifier rebind
+  after the TUI restarts. After the TUI is attached, start the notifier from
+  an external shell without pinning the language-server address.
+  `--antigravity-rediscover` lets `up` read the discovery file at startup when
+  `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are unset. Leave
+  `--antigravity-ls-address` unset so later `agy server restart` can hot-switch
+  the notifier. Restart the notifier from an external shell with
+  `agent-bus up ... --force` after upgrading agent-bus.
 - Before sending, the adapter checks target existence and `runState` via
   `ConversationService/GetConversation` (falling back to
   `agentapi get-conversation-metadata`) so deleted conversations fail loudly
@@ -363,20 +391,25 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   peer text never enters `agentapi` arguments.
 - **Restart recovery (best-effort, ownership-verified):** When started without a
   pinned `--antigravity-ls-address` (or `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS`), the
-  notifier and `liveness` automatically scan local
-  `~/.gemini/antigravity/daemon/*.json` (`$ANTIGRAVITY_APP_DATA_DIR/daemon`,
-  overridable via `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR`) on `unreachable` or
-  `401 unauthenticated` failures, verify which live language server owns
-  `--session-id` via `GetConversation`, and hot-switch `ls_address` + CSRF
-  token in memory. Pinning `--antigravity-ls-address` disables automatic
-  rediscovery unless `--antigravity-rediscover` (or
-  `AGENT_BUS_ANTIGRAVITY_REDISCOVER=1`) is passed; `--no-antigravity-rediscover`
-  (or `=0`) disables it explicitly. Passing `--antigravity-rediscover` also allows
-  `up` to discover a running server at startup without `ANTIGRAVITY_LS_ADDRESS`
-  or `ANTIGRAVITY_CSRF_TOKEN`. Note that `daemon/*.json` is an internal
-  Antigravity format, so manual `agent-bus up ... --force` remains the
-  fallback if an Antigravity build changes it. The running notifier stays
-  online if a replacement fails its startup checks.
+  notifier and `liveness` automatically scan local discovery files on
+  `unreachable` or `401 unauthenticated` failures, verify which live language
+  server owns `--session-id` via `GetConversation`, and hot-switch
+  `ls_address` + CSRF token in memory. Default scan covers Desktop
+  `~/.gemini/antigravity/daemon/*.json` (`httpPort`) and the CLI shared server
+  `~/.gemini/antigravity-cli/daemon/cli-server.json` (`port`). A CLI candidate
+  is used only when that server pid still holds the conversation presence
+  lock. `$ANTIGRAVITY_APP_DATA_DIR/daemon` is used when that variable is set;
+  `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` overrides the scan directory. Pinning
+  `--antigravity-ls-address` disables automatic rediscovery unless
+  `--antigravity-rediscover` (or `AGENT_BUS_ANTIGRAVITY_REDISCOVER=1`) is
+  passed; `--no-antigravity-rediscover` (or `=0`) disables it explicitly.
+  Passing `--antigravity-rediscover` also allows `up` to discover a running
+  server at startup without `ANTIGRAVITY_LS_ADDRESS` or
+  `ANTIGRAVITY_CSRF_TOKEN`. These discovery files are Antigravity internals,
+  so manual `agent-bus up ... --force` remains the fallback if a build changes
+  them. Standalone `agy` without the shared server still needs that fallback
+  after a TUI restart. The running notifier stays online if a replacement
+  fails its startup checks.
 - If the target Antigravity conversation runs shell commands in Standard
   Sandbox mode, start the notifier with a Python (>= 3.10) accessible inside
   the workspace sandbox and keep `AGENT_BUS_HOME` inside the workspace or `/tmp`
