@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from buslib.adapters.antigravity import (
     AntigravityAdapter,
+    _flock_holder_pids,
     discover_antigravity_daemon,
     env_antigravity_rediscover,
     normalize_ls_address,
@@ -526,6 +527,27 @@ def _write_daemon_json(path: Path, *, port: int, token: str, pid: int, mtime: fl
     os.utime(path, (mtime, mtime))
 
 
+def probe_linux_lock_identity() -> None:
+    with tempfile.TemporaryDirectory(prefix="bus-agy-lock-") as tmp:
+        path = Path(tmp) / "presence.lock"
+        path.touch()
+        info = path.stat()
+        major, minor = os.major(info.st_dev), os.minor(info.st_dev)
+        pid = os.getpid()
+        target = f"{major:02x}:{minor:02x}:{info.st_ino}"
+        other_locks = (
+            f"1: FLOCK ADVISORY WRITE {pid} {major + 1:02x}:{minor:02x}:{info.st_ino} 0 EOF\n"
+            f"2: FLOCK ADVISORY READ {pid} {major:02x}:{minor + 1:02x}:{info.st_ino} 0 EOF\n"
+            f"3: FLOCK ADVISORY WRITE {pid} {major:02x}:{minor:02x}:{info.st_ino + 1} 0 EOF\n"
+            f"4: -> FLOCK ADVISORY WRITE {pid} {target} 0 EOF\n"
+            f"5: POSIX ADVISORY WRITE {pid} {target} 0 EOF\n"
+        )
+        with patch.object(sys, "platform", "linux"), patch.object(Path, "read_text", return_value=other_locks) as locks:
+            assert _flock_holder_pids(path) == set()
+            locks.return_value += f"6: FLOCK ADVISORY WRITE {pid} {target} 0 EOF\n"
+            assert _flock_holder_pids(path) == {pid}
+
+
 def probe_rediscover_unit() -> None:
     dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
     dead_proc.wait()
@@ -657,13 +679,31 @@ def probe_rediscover_unit() -> None:
             assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
             holder_fd = os.open(lock_path, os.O_RDWR)
             try:
+                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
                 fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 found_cli = discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon)
                 assert found_cli is not None
                 assert found_cli["ls_address"] == f"127.0.0.1:{srv_new.httpd.server_address[1]}"
                 assert found_cli["csrf_token"] == "tok-new"
-            finally:
+                # A separate notifier must identify the server PID. Opening the file
+                # from a second process must never make that process the owner.
+                check_owner = """
+import os
+import sys
+from pathlib import Path
+from buslib.adapters.antigravity import _flock_holder_pids
+
+path = Path(sys.argv[1])
+assert _flock_holder_pids(path) == {os.getppid()}
+with path.open("rb"):
+    expected = set() if sys.platform == "darwin" else {os.getppid()}
+    assert _flock_holder_pids(path) == expected
+"""
+                subprocess.run([sys.executable, "-c", check_owner, str(lock_path)], cwd=HERE, check=True, timeout=10)
+                assert _flock_holder_pids(lock_path) == {os.getpid()}
                 fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
+            finally:
                 os.close(holder_fd)
 
             # unimplemented fallback via agentapi get-conversation-metadata must confirm UUID.
@@ -1152,6 +1192,7 @@ def probe_resolve_cli() -> None:
 
 if __name__ == "__main__":
     probe_resolve_cli()
+    probe_linux_lock_identity()
     with FakeConversationServer() as srv:
         probe_adapter_unit(srv)
         with tempfile.TemporaryDirectory(prefix="bus-antigravity-") as tmp:

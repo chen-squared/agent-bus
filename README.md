@@ -397,8 +397,11 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   `ls_address` + CSRF token in memory. Default scan covers Desktop
   `~/.gemini/antigravity/daemon/*.json` (`httpPort`) and the CLI shared server
   `~/.gemini/antigravity-cli/daemon/cli-server.json` (`port`). A CLI candidate
-  is used only when that server pid still holds the conversation presence
-  lock. `$ANTIGRAVITY_APP_DATA_DIR/daemon` is used when that variable is set;
+  is used only while the server holds the conversation presence lock.
+  Linux checks the device, inode and holder PID in `/proc/locks`. On macOS,
+  the kernel reports no PID for `flock`, so discovery requires an active lock
+  and a single process with the file open, matching the server PID.
+  `$ANTIGRAVITY_APP_DATA_DIR/daemon` is used when that variable is set;
   `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` overrides the scan directory. Pinning
   `--antigravity-ls-address` disables automatic rediscovery unless
   `--antigravity-rediscover` (or `AGENT_BUS_ANTIGRAVITY_REDISCOVER=1`) is

@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -332,34 +333,72 @@ def _is_cli_shared_server(path: Path, data: dict[str, Any]) -> bool:
     return path.name == "cli-server.json" or ("port" in data and "httpPort" not in data)
 
 
+def _darwin_flock_holder_pids(path: Path, info: os.stat_result) -> set[int]:
+    """Darwin reports PID -1 for flock. Only trust a single other opener."""
+    import ctypes
+    import fcntl
+    import struct
+
+    # Darwin struct flock: start, length, pid, type, whence. F_GETLK only
+    # queries the lock, so discovery never acquires a conversation's lock.
+    flock = struct.Struct("@qqihh")
+    query = flock.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+
+    def locked(fd: int) -> bool:
+        _, _, pid, kind, _ = flock.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))
+        return pid == -1 and kind in (fcntl.F_RDLCK, fcntl.F_WRLCK)
+
+    try:
+        list_pids = ctypes.CDLL("/usr/lib/libproc.dylib").proc_listpidspath
+    except AttributeError:
+        return set()
+
+    # Exclude our own descriptor from libproc's path scan. Two slots suffice
+    # to distinguish a single possible holder from ambiguous ownership.
+    proc_all_pids = 1
+    exclude_evtonly = 2
+    fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)) or not locked(fd):
+            return set()
+        pids = (ctypes.c_int * 2)()
+        size = list_pids(proc_all_pids, 0, os.fsencode(path), exclude_evtonly, pids, ctypes.sizeof(pids))
+        if size != ctypes.sizeof(ctypes.c_int) or pids[0] <= 0:
+            return set()
+        if not os.path.samestat(info, path.lstat()) or not locked(fd):
+            return set()
+        return {pids[0]}
+    finally:
+        os.close(fd)
+
+
 def _flock_holder_pids(path: Path) -> set[int]:
     try:
-        inode = path.stat().st_ino
-    except OSError:
-        return set()
-    holders: set[int] = set()
-    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return set()
+        if sys.platform == "darwin":
+            return _darwin_flock_holder_pids(path, info)
+        if not sys.platform.startswith("linux"):
+            return set()
         lines = Path("/proc/locks").read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return set()
+    # /proc/locks uses hex major:minor and a decimal inode. Inodes alone
+    # are not unique across filesystems.
+    identity = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+    holders: set[int] = set()
     for line in lines:
         parts = line.split()
-        if "FLOCK" not in parts or "->" in parts:
-            continue
-        pid = None
-        ident = None
-        for index, part in enumerate(parts):
-            if part in {"READ", "WRITE"} and index + 1 < len(parts) and parts[index + 1].isdigit():
-                pid = int(parts[index + 1])
-            if part.count(":") == 2:
-                ident = part
-        if pid is None or ident is None:
+        if len(parts) < 6 or parts[1] != "FLOCK" or parts[3] not in {"READ", "WRITE"}:
             continue
         try:
-            lock_inode = int(ident.rsplit(":", 1)[1])
+            pid = int(parts[4])
+            major, minor, inode = parts[5].split(":")
+            lock_identity = (int(major, 16), int(minor, 16), int(inode))
         except ValueError:
             continue
-        if lock_inode == inode and _pid_exists(pid):
+        if lock_identity == identity and _pid_exists(pid):
             holders.add(pid)
     return holders
 
