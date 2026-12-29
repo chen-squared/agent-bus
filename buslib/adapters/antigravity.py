@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +162,24 @@ def _json_error(text: str) -> str | None:
     return None
 
 
+def _read_rpc(ls_address: str, csrf_token: str, method: str, payload: dict, timeout: float) -> str:
+    """Keep all authenticated probes on the selected loopback endpoint."""
+    ls_address = normalize_ls_address(ls_address)
+    req = urllib.request.Request(
+        f"http://{ls_address}/{method}",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+        },
+    )
+    req.add_unredirected_header("x-antigravity-csrf-token", csrf_token)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
 def get_conversation(
     conversation_id: str,
     *,
@@ -167,22 +189,9 @@ def get_conversation(
 ) -> dict[str, Any]:
     """Read conversation state from Antigravity's ConversationService."""
     ls_address = normalize_ls_address(ls_address)
-    url = f"http://{ls_address}/product.v1.ConversationService/GetConversation"
-    body = json.dumps({"conversationId": conversation_id}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-        },
-    )
-    req.add_unredirected_header("x-antigravity-csrf-token", csrf_token)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        raw = _read_rpc(ls_address, csrf_token, "product.v1.ConversationService/GetConversation",
+                        {"conversationId": conversation_id}, timeout)
     except urllib.error.HTTPError as exc:
         if 300 <= exc.code < 400:
             return {"ok": False, "code": "redirect", "probe_error": "Antigravity language server returned a redirect"}
@@ -218,7 +227,7 @@ def get_conversation(
             "ls_address": ls_address,
             "conversation_id": conversation_id,
         }
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         return {
             "ok": False,
             "code": "unreachable",
@@ -245,13 +254,16 @@ def get_conversation(
             "ls_address": ls_address,
             "conversation_id": conversation_id,
         }
+    confirmed = data["id"].strip() if isinstance(data.get("id"), str) else None
+    if "id" in data and confirmed != conversation_id:
+        return {"ok": False, "code": "wrong_conversation", "probe_error": "GetConversation returned a different UUID"}
     state = data.get("state") if isinstance(data.get("state"), dict) else {}
     annotations = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
     metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
     return {
         "ok": True,
         "conversation_id": data.get("id") or conversation_id,
-        "confirmed_conversation_id": data["id"].strip() if isinstance(data.get("id"), str) and data["id"].strip() else None,
+        "confirmed_conversation_id": confirmed or None,
         "run_state": state.get("runState"),
         "update_time": state.get("updateTime"),
         "archived": bool(annotations.get("archived")),
@@ -333,7 +345,7 @@ def _is_cli_shared_server(path: Path, data: dict[str, Any]) -> bool:
     return path.name == "cli-server.json" or ("port" in data and "httpPort" not in data)
 
 
-def _darwin_flock_holder_pids(path: Path, info: os.stat_result) -> set[int]:
+def _darwin_flock_holder_pids(path: Path, info: os.stat_result) -> set[int] | None:
     """Darwin reports PID -1 for flock. Only trust a single other opener."""
     import ctypes
     import fcntl
@@ -344,14 +356,13 @@ def _darwin_flock_holder_pids(path: Path, info: os.stat_result) -> set[int]:
     flock = struct.Struct("@qqihh")
     query = flock.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
 
-    def locked(fd: int) -> bool:
+    def lock_state(fd: int) -> bool | None:
         _, _, pid, kind, _ = flock.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))
-        return pid == -1 and kind in (fcntl.F_RDLCK, fcntl.F_WRLCK)
-
-    try:
-        list_pids = ctypes.CDLL("/usr/lib/libproc.dylib").proc_listpidspath
-    except AttributeError:
-        return set()
+        if kind == fcntl.F_UNLCK:
+            return False
+        if pid == -1 and kind in (fcntl.F_RDLCK, fcntl.F_WRLCK):
+            return True
+        return None
 
     # Exclude our own descriptor from libproc's path scan. Two slots suffice
     # to distinguish a single possible holder from ambiguous ownership.
@@ -359,31 +370,27 @@ def _darwin_flock_holder_pids(path: Path, info: os.stat_result) -> set[int]:
     exclude_evtonly = 2
     fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        if not os.path.samestat(info, os.fstat(fd)) or not locked(fd):
+        if not os.path.samestat(info, os.fstat(fd)):
+            return None
+        locked = lock_state(fd)
+        if locked is None:
+            return None
+        if not locked:
             return set()
+        list_pids = ctypes.CDLL("/usr/lib/libproc.dylib").proc_listpidspath
         pids = (ctypes.c_int * 2)()
         size = list_pids(proc_all_pids, 0, os.fsencode(path), exclude_evtonly, pids, ctypes.sizeof(pids))
         if size != ctypes.sizeof(ctypes.c_int) or pids[0] <= 0:
-            return set()
-        if not os.path.samestat(info, path.lstat()) or not locked(fd):
-            return set()
+            return None
+        if not lock_state(fd):
+            return None
         return {pids[0]}
     finally:
         os.close(fd)
 
 
-def _flock_holder_pids(path: Path) -> set[int]:
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            return set()
-        if sys.platform == "darwin":
-            return _darwin_flock_holder_pids(path, info)
-        if not sys.platform.startswith("linux"):
-            return set()
-        lines = Path("/proc/locks").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return set()
+def _linux_flock_holder_pids(info: os.stat_result) -> set[int] | None:
+    lines = Path("/proc/locks").read_text(encoding="utf-8", errors="replace").splitlines()
     # /proc/locks uses hex major:minor and a decimal inode. Inodes alone
     # are not unique across filesystems.
     identity = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
@@ -398,15 +405,33 @@ def _flock_holder_pids(path: Path) -> set[int]:
             lock_identity = (int(major, 16), int(minor, 16), int(inode))
         except ValueError:
             continue
-        if lock_identity == identity and _pid_exists(pid):
+        if lock_identity == identity:
+            if not _pid_exists(pid):
+                return None
             holders.add(pid)
     return holders
 
 
-def _cli_session_attached(daemon_dir: Path, session_id: str, pid: int) -> bool:
-    """True when the shared CLI server holds this conversation's presence lock."""
-    lock_path = daemon_dir.parent / "presence" / f"{session_id}.lock"
-    return pid in _flock_holder_pids(lock_path)
+def _flock_holder_pids(path: Path) -> set[int] | None:
+    """An empty set means detached. Never treat an indeterminate lock as free."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        if sys.platform == "darwin":
+            holders = _darwin_flock_holder_pids(path, info)
+        elif sys.platform.startswith("linux"):
+            holders = _linux_flock_holder_pids(info)
+        else:
+            return None
+        return holders if os.path.samestat(info, path.lstat()) else None
+    except (OSError, AttributeError):
+        return None
 
 
 def _address_port(address: str | None) -> int | None:
@@ -421,80 +446,92 @@ def _address_port(address: str | None) -> int | None:
     return int(norm.rsplit(":", 1)[1])
 
 
-def _iter_daemon_candidates(
-    daemon_dir: Path,
-    session_id: str | None = None,
-) -> list[tuple[str, int, str]]:
-    """Return validated (ls_address, http_port, csrf_token) daemon candidates newest-first."""
-    ranked = _ranked_daemon_candidates(daemon_dir, session_id=session_id)
-    return [(addr, port, token) for _, addr, port, token in ranked]
+@dataclass(frozen=True)
+class _Daemon:
+    path: Path
+    port: int
+    token: str = field(repr=False)
+    pid: int | None
+    cli: bool
+    remote_control: bool
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def permits(self, session_id: str | None) -> bool:
+        if self.pid is not None and not _pid_exists(self.pid):
+            return False
+        if not self.cli:
+            return True
+        if not isinstance(session_id, str) or not self.pid:
+            return False
+        try:
+            if str(uuid.UUID(session_id)) != session_id:
+                return False
+        except ValueError:
+            return False
+        holders = _flock_holder_pids(self.path.parent.parent / "presence" / f"{session_id}.lock")
+        # A port-only JSON file is not enough authority for a detached chat.
+        return holders == {self.pid} or (holders == set() and self.path.name == "cli-server.json")
+
+    def still_permits(self, session_id: str) -> bool:
+        return _read_daemon(self.path) == self and self.permits(session_id)
 
 
-def _ranked_daemon_candidates(
-    daemon_dir: Path,
-    session_id: str | None = None,
-) -> list[tuple[tuple[float, str], str, int, str]]:
-    """Return validated daemon candidates as ((mtime, name), address, port, token)."""
-    if not daemon_dir.is_dir():
-        return []
+def _read_daemon(path: Path) -> _Daemon | None:
+    try:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            return None
+        if not 0 < st.st_size <= _DAEMON_JSON_MAX_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    port, token, pid = _daemon_http_port(data), data.get("csrfToken"), data.get("pid")
+    if port is None or not isinstance(token, str) or not token.strip():
+        return None
+    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
+        return None
+    return _Daemon(path, port, token.strip(), pid, _is_cli_shared_server(path, data), data.get("mode") == "remote-control")
+
+
+def _matching_cli_file(daemon_dir: str | Path | None, address: str, token: str) -> Path | None:
+    # Also protect bindings passed by `up` or a terminal as an address/token
+    # pair. Other explicit endpoints and Desktop have no shared CLI database.
+    port = _address_port(address)
+    for directory in resolve_daemon_dirs(daemon_dir):
+        server = _read_daemon(directory / "cli-server.json")
+        if server and (server.port, server.token) == (port, token):
+            return server.path
+    return None
+
+
+def _ranked_daemon_candidates(daemon_dir: Path) -> list[tuple[tuple[float, str], _Daemon]]:
     try:
         entries = list(daemon_dir.iterdir())
     except OSError:
         return []
-
-    uid = os.getuid() if hasattr(os, "getuid") else None
-    ranked: list[tuple[tuple[float, str], Path]] = []
+    ranked = []
     for path in entries:
-        if path.suffix != ".json":
+        if path.suffix == ".json":
+            try:
+                ranked.append(((path.lstat().st_mtime, path.name), path))
+            except OSError:
+                continue
+    candidates = []
+    for rank, path in sorted(ranked, reverse=True):
+        server = _read_daemon(path)
+        if server is None or (server.cli and server.pid is None):
             continue
-        try:
-            st = path.lstat()
-        except OSError:
+        if server.pid is not None and not _pid_exists(server.pid):
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            continue
-        if uid is not None and st.st_uid != uid:
-            continue
-        if st.st_size <= 0 or st.st_size > _DAEMON_JSON_MAX_BYTES:
-            continue
-        ranked.append(((st.st_mtime, path.name), path))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-
-    candidates: list[tuple[tuple[float, str], str, int, str]] = []
-    seen: set[tuple[int, str]] = set()
-    for rank, path in ranked:
+        candidates.append((rank, server))
         if len(candidates) >= _DAEMON_DISCOVERY_CAP:
             break
-        try:
-            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError, RecursionError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        port = _daemon_http_port(data)
-        if port is None:
-            continue
-        raw_token = data.get("csrfToken")
-        if not isinstance(raw_token, str) or not raw_token.strip():
-            continue
-        token = raw_token.strip()
-        pid = data.get("pid")
-        if pid is not None:
-            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not _pid_exists(pid):
-                continue
-        if _is_cli_shared_server(path, data):
-            if (
-                not session_id
-                or not isinstance(pid, int)
-                or isinstance(pid, bool)
-                or not _cli_session_attached(daemon_dir, session_id, pid)
-            ):
-                continue
-        key = (port, token)
-        if key in seen:
-            continue
-        seen.add(key)
-        candidates.append((rank, f"127.0.0.1:{port}", port, token))
     return candidates
 
 
@@ -525,6 +562,36 @@ def _agentapi_owns_conversation(stdout: str, session_id: str) -> bool:
     return isinstance(root_id, str) and root_id.strip() == session_id
 
 
+def _confirmed_probe(
+    session_id: str, address: str, token: str, *, timeout: float, cli_path: str | None = None,
+    cli_prefix: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Require an explicit native ID, including on the legacy metadata fallback."""
+    probe = get_conversation(session_id, ls_address=address, csrf_token=token, timeout=timeout)
+    if probe.get("ok") and probe.get("confirmed_conversation_id") == session_id:
+        return probe
+    if probe.get("code") != "unimplemented":
+        return None
+    prefix = cli_prefix or resolve_antigravity_cli(cli_path)
+    if not prefix:
+        return None
+    try:
+        res = subprocess.run(
+            [*prefix, "get-conversation-metadata", session_id],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+            env=_agentapi_env(address, token),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if res.returncode or not _agentapi_owns_conversation(res.stdout, session_id):
+        return None
+    return {
+        "ok": True, "conversation_id": session_id, "confirmed_conversation_id": session_id,
+        "run_state": None, "update_time": None, "archived": False,
+        "ls_address": address, "source": "agentapi",
+    }
+
+
 def discover_antigravity_daemon(
     session_id: str,
     *,
@@ -536,66 +603,49 @@ def discover_antigravity_daemon(
     timeout: float = 5.0,
 ) -> dict[str, Any] | None:
     """Find a running local Antigravity language server that owns session_id."""
-    resolved_dirs = resolve_daemon_dirs(daemon_dir)
-    if not resolved_dirs:
-        return None
     excluded_port = _address_port(exclude_address)
     excluded_tok = resolve_csrf_token(exclude_csrf_token) if exclude_csrf_token is not None else ""
-    prefix = cli_prefix
+    ranked = []
+    for directory in resolve_daemon_dirs(daemon_dir):
+        ranked.extend(_ranked_daemon_candidates(directory))
+    # A Desktop alias for the same endpoint must not bypass the CLI checks.
+    ranked.sort(key=lambda item: (item[1].cli, item[0]), reverse=True)
 
-    ranked: list[tuple[tuple[float, str], str, int, str]] = []
-    seen: set[tuple[int, str]] = set()
-    for resolved_dir in resolved_dirs:
-        for item in _ranked_daemon_candidates(resolved_dir, session_id=session_id):
-            key = (item[2], item[3])
-            if key in seen:
-                continue
-            seen.add(key)
-            ranked.append(item)
-    ranked.sort(key=lambda item: item[0], reverse=True)
-
-    for _, candidate_addr, port, token in ranked[:_DAEMON_DISCOVERY_CAP]:
-        if excluded_port == port and excluded_tok == token:
+    seen = set()
+    match = None
+    for _, server in ranked:
+        key = (server.port, server.token)
+        if key == (excluded_port, excluded_tok) or key in seen:
             continue
-        probe = get_conversation(session_id, ls_address=candidate_addr, csrf_token=token, timeout=timeout)
-        if probe.get("ok") and probe.get("confirmed_conversation_id") == session_id:
-            return {
-                "ls_address": candidate_addr,
-                "csrf_token": token,
-                "probe": {**probe, "rediscovered": True},
-            }
-        if probe.get("code") == "unimplemented":
-            if prefix is None:
-                prefix = resolve_antigravity_cli(cli_path)
-            if prefix is None:
-                continue
-            try:
-                res = subprocess.run(
-                    [*prefix, "get-conversation-metadata", session_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    env=_agentapi_env(candidate_addr, token),
-                )
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if res.returncode == 0 and _agentapi_owns_conversation(res.stdout, session_id):
-                return {
-                    "ls_address": candidate_addr,
-                    "csrf_token": token,
-                    "probe": {
-                        "ok": True,
-                        "conversation_id": session_id,
-                        "confirmed_conversation_id": session_id,
-                        "run_state": None,
-                        "update_time": None,
-                        "archived": False,
-                        "ls_address": candidate_addr,
-                        "source": "agentapi",
-                        "rediscovered": True,
-                    },
-                }
+        if server.cli and not server.permits(session_id):
+            if server.path.name == "cli-server.json":
+                return None
+            continue
+        if len(seen) >= _DAEMON_DISCOVERY_CAP:
+            break
+        seen.add(key)
+        probe = _confirmed_probe(
+            session_id, server.address, server.token, timeout=timeout, cli_path=cli_path, cli_prefix=cli_prefix,
+        )
+        if probe is None:
+            continue
+        # Two different writers confirming the same CLI UUID are ambiguous.
+        # Desktop-only discovery retains its newest-first behavior.
+        if match is not None:
+            return None
+        match = (server, probe)
+        if not server.cli:
+            break
+    if match is not None:
+        server, probe = match
+        if server.cli and not server.still_permits(session_id):
+            return None
+        return {
+            "ls_address": server.address,
+            "csrf_token": server.token,
+            "cli_server_file": str(server.path.absolute()) if server.cli else None,
+            "probe": {**probe, "rediscovered": True},
+        }
     return None
 
 
@@ -631,8 +681,17 @@ def probe_antigravity_session(
             return {"ok": False, "code": "missing_address", "probe_error": "ANTIGRAVITY_LS_ADDRESS is not set"}
         return {"ok": False, "code": "missing_token", "probe_error": "ANTIGRAVITY_CSRF_TOKEN is not set"}
 
+    cli_file = _matching_cli_file(daemon_dir, addr, token)
+    if cli_file is not None:
+        server = _read_daemon(cli_file)
+        if server and server.token == token and server.port == _address_port(addr) and server.permits(session_id):
+            confirmed = _confirmed_probe(session_id, addr, token, timeout=timeout, cli_path=cli_path)
+            if confirmed and server.still_permits(session_id):
+                return {**confirmed, "cli_server_file": str(server.path.absolute())}
+        return {"ok": False, "code": "unverified", "probe_error": "Cannot verify shared CLI conversation ownership"}
+
     probe = get_conversation(session_id, ls_address=addr, csrf_token=token, timeout=timeout)
-    if probe.get("ok") or probe.get("code") in {"not_found", "redirect"}:
+    if probe.get("ok") or probe.get("code") in {"not_found", "redirect", "wrong_conversation"}:
         return probe
     code = probe.get("code")
     if code in {"unauthenticated", "unreachable"}:
@@ -686,6 +745,58 @@ def probe_antigravity_session(
     }
 
 
+def _cli_disk_steps(server: _Daemon, session_id: str) -> int | None:
+    db = server.path.parent.parent / "conversations" / f"{session_id}.db"
+    try:
+        info = db.lstat()
+    except FileNotFoundError:
+        return None  # A new, in-memory conversation may not have a database yet.
+    except OSError as exc:
+        raise TransientAdapterError(f"Cannot inspect Antigravity CLI history for {session_id}") from exc
+    try:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise TransientAdapterError(f"Unsafe Antigravity CLI database for {session_id}")
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+            return conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+    except (sqlite3.Error, OSError) as exc:
+        raise TransientAdapterError(
+            f"Cannot read Antigravity CLI steps for {session_id}. Check the conversation database."
+        ) from exc
+
+
+def _check_cli_cache(server: _Daemon, session_id: str, address: str) -> None:
+    """Compare committed steps with a fresh summary from this exact writer."""
+    disk_steps = _cli_disk_steps(server, session_id)
+    if not disk_steps:
+        return
+    method = "exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
+    try:
+        result = json.loads(_read_rpc(address, server.token, method, {}, 5.0))
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        result = None
+    summaries = result.get("trajectorySummaries") if isinstance(result, dict) else None
+    entry = summaries.get(session_id) if isinstance(summaries, dict) else None
+    count = entry.get("stepCount") if isinstance(entry, dict) else None
+    if type(count) is not int or count < 0:
+        raise TransientAdapterError(
+            f"Cannot verify Antigravity CLI step count for {session_id}. Check `agy server status` and attach with `agy --server`."
+        )
+    if count < disk_steps:
+        recovery = (
+            "restart the remote-control service (Linux: systemctl --user restart antigravity-cli-daemon.service)"
+            if server.remote_control else "run `agy server restart --wait`"
+        )
+        raise TransientAdapterError(
+            f"Stale Antigravity CLI cache for {session_id} (steps in memory {count}, on disk {disk_steps}). "
+            f"After active turns finish, {recovery}. Bus will retry automatically."
+        )
+    # A concurrent commit during the RPC is not evidence of a stale server.
+    # Retry with a new snapshot if the reply no longer covers the history.
+    latest = _cli_disk_steps(server, session_id)
+    if latest is None or latest < disk_steps or latest > count:
+        raise TransientAdapterError("Antigravity CLI history changed during verification. Bus will retry.")
+
+
 class AntigravityAdapter:
     def __init__(
         self,
@@ -696,6 +807,7 @@ class AntigravityAdapter:
         *,
         allow_rediscover: bool | None = None,
         daemon_dir: str | Path | None = None,
+        cli_server_file: str | None = None,
     ):
         self.session_id = antigravity_conversation_id(session_id)
         self.cwd = cwd
@@ -726,6 +838,7 @@ class AntigravityAdapter:
                 # paired with a newly discovered credential.
                 self.ls_address = found["ls_address"]
                 self.csrf_token = found["csrf_token"]
+                cli_server_file = found["cli_server_file"]
 
         if not self.ls_address:
             raise SystemExit(
@@ -734,6 +847,10 @@ class AntigravityAdapter:
             )
         if not self.csrf_token:
             raise SystemExit("error: ANTIGRAVITY_CSRF_TOKEN is required for the antigravity adapter")
+
+        self._cli_file = Path(cli_server_file) if cli_server_file else _matching_cli_file(
+            self.daemon_dir, self.ls_address, self.csrf_token,
+        )
 
         try:
             help_result = self._run(["--help"])
@@ -775,20 +892,54 @@ class AntigravityAdapter:
         )
         if found is None:
             return None
+        if found["cli_server_file"]:
+            self._cli_file = Path(found["cli_server_file"])
+            return self._check_shared_target()
+        self._switch_endpoint(found["ls_address"], found["csrf_token"])
+        return found["probe"]
+
+    def _switch_endpoint(self, address: str, token: str) -> None:
         old_addr = self.ls_address
-        self.ls_address = found["ls_address"]
-        self.csrf_token = found["csrf_token"]
+        self.ls_address = address
+        self.csrf_token = token
         print(
             f"[antigravity {self.session_id}] switched language server from {old_addr} to {self.ls_address}",
             flush=True,
         )
-        return found["probe"]
+
+    def _check_shared_target(self) -> dict[str, Any]:
+        # Keep following this publication through a restart. Never fall back
+        # to a different process just because it can also read the UUID.
+        assert self._cli_file is not None
+        server = _read_daemon(self._cli_file)
+        if not server or not server.cli or not server.permits(self.session_id):
+            raise TransientAdapterError(
+                "Antigravity CLI shared server missing or presence lock held by another or unknown process. "
+                "Check `agy server status` and attach with `agy --server`."
+            )
+        changed = (server.port, server.token) != (_address_port(self.ls_address), self.csrf_token)
+        if changed and not self.allow_rediscover:
+            raise TransientAdapterError("Antigravity CLI shared endpoint changed. Rebind the pinned notifier.")
+        # Preserve explicit loopback host selection for both checks and send.
+        address = server.address if changed else self.ls_address
+        probe = _confirmed_probe(self.session_id, address, server.token, timeout=10.0, cli_prefix=self.cli_prefix)
+        if not probe:
+            raise TransientAdapterError(f"Cannot verify Antigravity CLI conversation {self.session_id} on the shared server")
+        if probe.get("run_state") != "RUN_STATE_CANCELLING":
+            _check_cli_cache(server, self.session_id, address)
+        if not server.still_permits(self.session_id):
+            raise TransientAdapterError("Antigravity CLI server or conversation ownership changed during verification")
+        if changed:
+            self._switch_endpoint(server.address, server.token)
+        return probe
 
     def _check_target(self) -> None:
         # `agentapi send-message` exits 0 even for deleted/unknown conversation
         # IDs. Verify target existence and runState before pushing so messages
         # are never silently acked into a nonexistent conversation.
-        probe = get_conversation(
+        if self._cli_file is None:
+            self._cli_file = _matching_cli_file(self.daemon_dir, self.ls_address, self.csrf_token)
+        probe = self._check_shared_target() if self._cli_file else get_conversation(
             self.session_id,
             ls_address=self.ls_address,
             csrf_token=self.csrf_token,
@@ -819,6 +970,8 @@ class AntigravityAdapter:
             )
         if code == "not_found":
             raise AdapterError(f"Antigravity conversation {self.session_id} not found")
+        if code == "wrong_conversation":
+            raise TransientAdapterError(probe["probe_error"])
         if code == "unauthenticated":
             raise AdapterError(
                 "Antigravity authentication failed; restart the notifier with a current ANTIGRAVITY_CSRF_TOKEN"

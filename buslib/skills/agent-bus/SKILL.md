@@ -119,28 +119,33 @@ sign in:
 grok agent leader --no-exit-on-disconnect
 ```
 
-For an Antigravity CLI (`agy`) conversation, keep the TUI on the shared CLI
-server. Bare `agy` and `agy --no-server` start a per-process embedded language
-server and write no discovery file, so restart auto-find cannot follow that
-TUI. Start the shared server, attach with `--server`, then start the notifier
-from an external shell:
+For Antigravity CLI (`agy`), first check `agy server status`. Use one shared
+service. If official Remote Control is enabled, `agy remote-control start`
+provides the shared service (`mode=remote-control`). Otherwise use
+`agy server start`. Running both can create conflicting caches.
+
+Attach terminals with `agy --server` or `agy -r <uuid> --server`. Bare `agy`
+can start an independent service unless **Shared Server** is set to
+**attach** in `/config`. Use the target's native UUID in an external shell
+without an inherited LS address or CSRF token.
 
 ```bash
-agy login --status
-agy server start
-agy server status
-agy --server --conversation "$ANTIGRAVITY_CONVERSATION_ID"
 agent-bus up --agent-id <id> --adapter antigravity \
   --session-id "$ANTIGRAVITY_CONVERSATION_ID" \
   --antigravity-rediscover --verify-session --quiet
 ```
 
-A new conversation can use `agy --server`. `--server` fails if no shared
-server is running. Several attached conversations share that one server port;
-delivery still targets `--session-id`. The shared server publishes
-`~/.gemini/antigravity-cli/daemon/cli-server.json` (`port` + `csrfToken`) and
-holds the conversation presence lock. Leave `--antigravity-ls-address` unset
-so later `agy server restart` can hot-switch the notifier.
+The notifier can find a detached session through
+`~/.gemini/antigravity-cli/daemon/cli-server.json` if the service confirms the
+exact UUID. A held presence lock must belong to that service. If ownership
+is unclear, check for another terminal using an embedded server.
+
+When the server's cached step count trails `conversations/<uuid>.db` or
+cannot be verified, leave the original message pending. After active turns
+finish, restart the owning service with `agy server restart --wait` for the
+independent server or `systemctl --user restart antigravity-cli-daemon.service`
+for Linux Remote Control. Check `agy server status` and let the notifier
+retry. Avoid sending a duplicate.
 
 For Antigravity Desktop, pass the conversation UUID
 (`"$ANTIGRAVITY_CONVERSATION_ID"` inside that conversation's shell) and start
@@ -161,10 +166,10 @@ injects mid-turn into running ones). Desktop writes
 `~/.gemini/antigravity/daemon/*.json`. Unless `--antigravity-ls-address` is
 pinned (or `--no-antigravity-rediscover` is passed), `unreachable`/`401`
 failures best-effort rediscover the new port/CSRF from Desktop `daemon/*.json`
-or CLI `cli-server.json` after verifying `--session-id` ownership. A CLI
-candidate is accepted only while that server holds the presence lock. If
-rediscovery fails, restart the notifier with `agent-bus up ... --force`.
-Bare `agy` still needs that `--force` rebind after the TUI restarts.
+or CLI `cli-server.json` after verifying `--session-id` ownership. A shared
+CLI binding follows the original discovery file. For an embedded terminal
+without a discovery file, use `agent-bus up ... --force` to rebind after
+restarting that terminal.
 
 For a command adapter (Claude Code or a custom hook):
 

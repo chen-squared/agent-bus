@@ -317,17 +317,33 @@ the flat `postToolUse` entries used by the legacy adapter. See the
 
 ### Antigravity wake
 
-Antigravity conversations expose `agentapi send-message` (and
-`ConversationService/GetConversation` on `ANTIGRAVITY_LS_ADDRESS`), which wakes
-idle conversations and injects mid-turn into running ones. For `agy` CLI, keep
-the TUI on the shared server. Bare `agy` writes no discovery file, so a later
-restart cannot auto-find the new port.
+Agent-bus sends a pointer to the native conversation UUID through
+`agentapi send-message`. It can wake an idle chat or inject into a running
+turn. The adapter works independently of Agent Viewer.
+
+**Use one shared CLI service per CLI home.** Check `agy server status` first.
+
+- With official Remote Control, use `agy remote-control start`. It publishes
+  `~/.gemini/antigravity-cli/daemon/cli-server.json` with
+  `"mode": "remote-control"`. Do not also run `agy server start`.
+- Without Remote Control, use `agy server start` alone.
+- If an independent server took `cli-server.lock` first, Remote Control may
+  be running a second language server with its own cache. Wait for active
+  turns to finish, run `agy server stop` for the independent server, then
+  restart Remote Control. On Linux with the user service, run
+  `systemctl --user restart antigravity-cli-daemon.service`.
+  Recheck `agy server status` before attaching terminals.
+
+Use `agy --server` for a new chat, or `agy -r <uuid> --server` to attach an
+existing one. To attach by default, set **Shared Server** to **attach** in
+`/config` (`"sharedServer": "attach"` in `~/.gemini/antigravity-cli/settings.json`).
+With the setting off, bare `agy` starts a separate embedded server.
+Avoid `agy --no-server` for chats shared with Remote Control.
+
+In an external shell, set `ANTIGRAVITY_CONVERSATION_ID` to the target's
+native UUID and leave the language server address and CSRF token unset.
 
 ```bash
-agy login --status
-agy server start
-agy server status
-agy --server --conversation "$ANTIGRAVITY_CONVERSATION_ID"
 agent-bus up --agent-id dev-agy --adapter antigravity \
   --session-id "$ANTIGRAVITY_CONVERSATION_ID" \
   --antigravity-rediscover --verify-session --quiet
@@ -347,8 +363,9 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
 - `--antigravity-ls-address host:port` (or `AGENT_BUS_ANTIGRAVITY_LS_ADDRESS` /
   `ANTIGRAVITY_LS_ADDRESS`) selects the local Antigravity language server.
   Use `localhost` or a loopback IP. Conversation state checks reject redirects.
-- `ANTIGRAVITY_CSRF_TOKEN` must be present in the environment. It is never
-  written to CLI argv, PID files, or logs.
+- Explicit endpoints need `ANTIGRAVITY_CSRF_TOKEN` in the environment.
+  Discovery reads it from the local service record. The notifier keeps it
+  out of command arguments, PID files and logs.
 - `--cli /path/to/agentapi` overrides CLI autodetection (`agentapi` on `PATH`,
   `$ANTIGRAVITY_APP_DATA_DIR/bin/agentapi`, `ANTIGRAVITY_AGENTAPI_EXE`,
   `~/.gemini/antigravity/bin/agentapi`, Antigravity Desktop's
@@ -364,23 +381,29 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   runs a persistent hub that writes `daemon/*.json` with `httpPort` and
   `csrfToken`. Keep CLI conversations on the shared server so restart
   auto-find can follow them.
-- **Shared CLI server:** start the shared server, then attach the TUI to it.
-  The server publishes `~/.gemini/antigravity-cli/daemon/cli-server.json`
-  (`port` + `csrfToken`, mode 0600) and holds each attached conversation's
-  `presence/<conversation-id>.lock`. Several attached conversations share that
-  one port; `send-message` and `GetConversation` still address one
-  conversation UUID.
-
-  A new conversation can use `agy --server`. `--server` fails if no shared
-  server is running. Bare `agy` and `agy --no-server` keep the standalone
-  embedded server, write no discovery file, and still need a notifier rebind
-  after the TUI restarts. After the TUI is attached, start the notifier from
-  an external shell without pinning the language-server address.
-  `--antigravity-rediscover` lets `up` read the discovery file at startup when
-  `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are unset. Leave
-  `--antigravity-ls-address` unset so later `agy server restart` can hot-switch
-  the notifier. Restart the notifier from an external shell with
-  `agent-bus up ... --force` after upgrading agent-bus.
+- **CLI ownership.** Closing a terminal can release or remove
+  `presence/<uuid>.lock` while the service still owns the conversation.
+  A live `cli-server.json` and an authenticated response confirming the exact
+  UUID allow discovery even then. A held lock must belong to the server PID.
+  Linux matches the device and inode in `/proc/locks`. macOS requires a
+  single opener for a held lock. Foreign or ambiguous ownership blocks
+  delivery. A bound notifier follows the same discovery file across restarts.
+- **CLI history.** Before sending, the notifier reads the committed step
+  count from `conversations/<uuid>.db` in read-only mode, then looks up that
+  UUID in a fresh `GetAllCascadeTrajectories` response when the database
+  contains steps. If disk history is ahead or the comparison cannot be
+  verified, the message stays pending
+  under its original TTL. The notifier logs the reason and retries without
+  consuming the failure budget. Avoid resending the message. If the send
+  already ran and its receipt was lost, check the native chat before
+  retrying a dead letter with an unknown delivery outcome.
+- **Recover a stale cache.** Let active turns finish. For the independent
+  server run `agy server restart --wait`. For Remote Control restart its
+  service (on Linux, `systemctl --user restart antigravity-cli-daemon.service`).
+  Check `agy server status` and reattach with `agy -r <uuid> --server` if
+  needed. Keep automatic rediscovery enabled so the notifier can verify
+  the replacement port and token. After upgrading agent-bus itself, replace
+  the old notifier from an external shell with `agent-bus up ... --force`.
 - Before sending, the adapter checks target existence and `runState` via
   `ConversationService/GetConversation` (falling back to
   `agentapi get-conversation-metadata`) so deleted conversations fail loudly
@@ -396,12 +419,8 @@ agent-bus up --agent-id dev-agy --adapter antigravity \
   server owns `--session-id` via `GetConversation`, and hot-switch
   `ls_address` + CSRF token in memory. Default scan covers Desktop
   `~/.gemini/antigravity/daemon/*.json` (`httpPort`) and the CLI shared server
-  `~/.gemini/antigravity-cli/daemon/cli-server.json` (`port`). A CLI candidate
-  is used only while the server holds the conversation presence lock.
-  Linux checks the device, inode and holder PID in `/proc/locks`. On macOS,
-  the kernel reports no PID for `flock`, so discovery requires an active lock
-  and a single process with the file open, matching the server PID.
-  `$ANTIGRAVITY_APP_DATA_DIR/daemon` is used when that variable is set;
+  `~/.gemini/antigravity-cli/daemon/cli-server.json` (`port`). Setting
+  `ANTIGRAVITY_APP_DATA_DIR` narrows the scan to that home's `daemon/`.
   `AGENT_BUS_ANTIGRAVITY_DAEMON_DIR` overrides the scan directory. Pinning
   `--antigravity-ls-address` disables automatic rediscovery unless
   `--antigravity-rediscover` (or `AGENT_BUS_ANTIGRAVITY_REDISCOVER=1`) is

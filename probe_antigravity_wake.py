@@ -83,6 +83,8 @@ class FakeConversationServer:
         self.csrf_token = csrf_token
         self.conversations = set(conversations) if conversations is not None else {CONVERSATION, SECOND_CONVERSATION}
         self.requests: list[dict] = []
+        self.summaries = {}
+        self.before_summary = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -99,11 +101,16 @@ class FakeConversationServer:
                 body = json.loads(raw) if raw else {}
                 token = self.headers.get("x-antigravity-csrf-token", "")
                 outer.requests.append({"path": self.path, "body": body, "csrf_ok": token == outer.csrf_token})
-                if self.path != "/product.v1.ConversationService/GetConversation":
-                    self._send(404, {"code": "unimplemented", "message": "unknown path"})
-                    return
                 if token != outer.csrf_token:
                     self._send(401, {"code": "unauthenticated", "message": "invalid CSRF token"})
+                    return
+                if self.path == "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+                    if outer.before_summary:
+                        outer.before_summary()
+                    self._send(200, {"trajectorySummaries": outer.summaries})
+                    return
+                if self.path != "/product.v1.ConversationService/GetConversation":
+                    self._send(404, {"code": "unimplemented", "message": "unknown path"})
                     return
                 if outer.mode == "redirect":
                     self.send_response(302)
@@ -128,7 +135,7 @@ class FakeConversationServer:
                 self._send(
                     200,
                     {
-                        "id": conv_id,
+                        "id": SECOND_CONVERSATION if outer.mode == "wrong_id" else conv_id,
                         "metadata": {"projectId": "proj-1", "rootConversationId": conv_id},
                         "annotations": {"title": "probe-conv", "archived": False},
                         "state": {
@@ -656,7 +663,7 @@ def probe_rediscover_unit() -> None:
             assert found["probe"]["rediscovered"] is True
             assert found["probe"]["confirmed_conversation_id"] == CONVERSATION
 
-            # CLI shared-server schema uses `port` and requires the server pid to hold presence.
+            # Closing the TUI leaves the shared server available for the same UUID.
             import fcntl
 
             cli_home = root / "cli-home"
@@ -676,10 +683,10 @@ def probe_rediscover_unit() -> None:
                     }
                 )
             )
-            assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
+            assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is not None
             holder_fd = os.open(lock_path, os.O_RDWR)
             try:
-                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
+                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is not None
                 fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 found_cli = discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon)
                 assert found_cli is not None
@@ -696,13 +703,13 @@ from buslib.adapters.antigravity import _flock_holder_pids
 path = Path(sys.argv[1])
 assert _flock_holder_pids(path) == {os.getppid()}
 with path.open("rb"):
-    expected = set() if sys.platform == "darwin" else {os.getppid()}
+    expected = None if sys.platform == "darwin" else {os.getppid()}
     assert _flock_holder_pids(path) == expected
 """
                 subprocess.run([sys.executable, "-c", check_owner, str(lock_path)], cwd=HERE, check=True, timeout=10)
                 assert _flock_holder_pids(lock_path) == {os.getpid()}
                 fcntl.flock(holder_fd, fcntl.LOCK_UN)
-                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is None
+                assert discover_antigravity_daemon(CONVERSATION, daemon_dir=cli_daemon) is not None
             finally:
                 os.close(holder_fd)
 

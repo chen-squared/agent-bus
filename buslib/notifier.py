@@ -244,6 +244,7 @@ def main(*, on_start: Callable[[], None] | None = None) -> int:
                         help="desktop, unix:// for the standalone daemon, unix:///path, or a WebSocket URL")
     parser.add_argument("--grok-socket", default=os.environ.get("AGENT_BUS_GROK_SOCKET"))
     parser.add_argument("--antigravity-ls-address", default=None)
+    parser.add_argument("--antigravity-cli-server-file", help=argparse.SUPPRESS)
     parser.add_argument("--antigravity-rediscover", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--cwd", default=os.environ.get("AGENT_BUS_CWD", os.getcwd()), help="working directory for the adapter (default: current directory)")
     parser.add_argument("--poll", type=float, default=_env_float("AGENT_BUS_POLL", 1.0))
@@ -294,6 +295,7 @@ def _build_adapter(args: argparse.Namespace, session_id: str | None) -> Adapter:
             args.cwd,
             args.antigravity_ls_address,
             allow_rediscover=args.antigravity_rediscover,
+            cli_server_file=args.antigravity_cli_server_file,
         )
     if adapter_kind == "tmux":
         if not args.tmux_target:

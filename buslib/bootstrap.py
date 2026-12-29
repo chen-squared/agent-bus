@@ -355,6 +355,10 @@ def _notifier_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--grok-socket", args.grok_socket]
     if args.adapter == "antigravity" and args.antigravity_ls_address:
         argv += ["--antigravity-ls-address", args.antigravity_ls_address]
+    if args.adapter == "antigravity" and getattr(args, "antigravity_cli_server_file", None):
+        # Preserve the verified publication even if it disappears between
+        # discovery in the parent and the notifier's first delivery.
+        argv += ["--antigravity-cli-server-file", args.antigravity_cli_server_file]
     if args.adapter == "antigravity" and getattr(args, "antigravity_rediscover", None) is not None:
         argv += ["--antigravity-rediscover" if args.antigravity_rediscover else "--no-antigravity-rediscover"]
     if args.cwd:
@@ -615,6 +619,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 )
             args.antigravity_ls_address = found["ls_address"]
             ag_csrf = found["csrf_token"]
+            args.antigravity_cli_server_file = found["cli_server_file"]
             ag_discovered_probe = found["probe"]
         if not args.antigravity_ls_address:
             raise SystemExit(
@@ -676,6 +681,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 cli_path=args.cli,
                 allow_rediscover=False,
             )
+            args.antigravity_cli_server_file = session_probe.pop("cli_server_file", None)
             if (
                 not session_probe.get("ok")
                 and session_probe.get("code") in {"unreachable", "unauthenticated"}
@@ -690,6 +696,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 if found is not None:
                     args.antigravity_ls_address = found["ls_address"]
                     ag_csrf = found["csrf_token"]
+                    args.antigravity_cli_server_file = found["cli_server_file"]
                     session_probe = found["probe"]
         if args.verify_session:
             if not session_probe.get("ok"):
